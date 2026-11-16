@@ -4,7 +4,11 @@ const express = require("express");
 const { findByRowId, findMany, updateRow, escapeZcql } = require("../catalyst/datastore");
 const { requireAuth, requireClientScope, isStaff, safeStr } = require("../utils/authUtils");
 const { formatZAR } = require("../services/invoices");
-const { cancelPaystackSubscriptionRemote } = require("../services/paystackSubscriptions");
+const { generateSubscriptionManageLink } = require("../services/paystack");
+const {
+  cancelPaystackSubscriptionRemote,
+  resolveAndPersistPaystackSubscriptionLink,
+} = require("../services/paystackSubscriptions");
 const { nowUtcForCatalyst } = require("../utils/dateUtils");
 const { logActivity } = require("../catalyst/datastore");
 
@@ -121,6 +125,77 @@ function createPortalRouter() {
       return res.json({ ok: true, rows: enriched });
     } catch (err) {
       return res.status(500).json({ ok: false, error: String(err?.message || err) });
+    }
+  });
+
+  /** Client: Paystack hosted page to update card on a linked subscription. */
+  router.post("/api/portal/payment/manage-link", requireAuth, requireClientScope, async (req, res) => {
+    try {
+      const clientIdVal = clientId(req);
+      if (!clientIdVal) return res.status(400).json({ ok: false, error: "No client linked" });
+
+      const requestedSubId = safeStr(req.body?.subscription_rowid);
+      let sub = null;
+      if (requestedSubId) {
+        sub = await findByRowId(req, "subscriptions", requestedSubId);
+        if (!sub) return res.status(404).json({ ok: false, error: "Subscription not found" });
+        if (String(sub.client_rowid) !== String(clientIdVal)) {
+          return res.status(403).json({ ok: false, error: "Forbidden" });
+        }
+      } else {
+        const rows = await findMany(
+          req,
+          "subscriptions",
+          `client_rowid='${escapeZcql(clientIdVal)}'`,
+          "CREATEDTIME DESC",
+          50,
+          0,
+        );
+        const eligible = rows.filter((r) => {
+          const st = safeStr(r.status).toLowerCase();
+          return st !== "cancelled" && st !== "pending";
+        });
+        sub = eligible.find((r) => safeStr(r.paystack_subscription_code)) || eligible[0] || null;
+      }
+
+      if (!sub) {
+        return res.status(404).json({
+          ok: false,
+          error: "No active subscription found. Complete your first payment from My Subscriptions first.",
+        });
+      }
+
+      sub = await resolveAndPersistPaystackSubscriptionLink(req, sub);
+      const psCode = safeStr(sub.paystack_subscription_code);
+      if (!psCode) {
+        return res.status(400).json({
+          ok: false,
+          error: "Recurring billing is not linked yet. Use Pay now on your subscription, then try again.",
+        });
+      }
+
+      const link = await generateSubscriptionManageLink(psCode);
+      await logActivity(req, {
+        actor_type: isStaff(req.user) ? safeStr(req.user.role) : "client",
+        actor_email: safeStr(req.user.email),
+        action: "subscription.payment_manage_link",
+        entity_type: "subscription",
+        entity_rowid: String(sub.ROWID),
+        summary: `Opened payment management for subscription ${sub.ROWID}`,
+      });
+
+      return res.json({
+        ok: true,
+        link,
+        subscription_rowid: String(sub.ROWID),
+        paystack_subscription_code: psCode,
+      });
+    } catch (err) {
+      console.error("portal_payment_manage_link", err);
+      return res.status(502).json({
+        ok: false,
+        error: "Could not open payment management. Please try again or contact Manvic support.",
+      });
     }
   });
 

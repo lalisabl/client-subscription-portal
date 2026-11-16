@@ -207,6 +207,21 @@ async function listSubscriptions(query = {}) {
   return json.data || [];
 }
 
+/** Hosted page where customer updates card / cancels subscription on Paystack. */
+async function generateSubscriptionManageLink(subscriptionCode) {
+  const code = encodeURIComponent(safeStr(subscriptionCode));
+  if (!code) throw new Error("Subscription code is required");
+  let json;
+  try {
+    json = await paystackRequest("GET", `/subscription/${code}/manage/link`);
+  } catch (getErr) {
+    json = await paystackRequest("POST", `/subscription/${code}/manage/link`, {});
+  }
+  const link = safeStr(json.data?.link);
+  if (!link) throw new Error("Could not generate payment management link");
+  return link;
+}
+
 async function listSubscriptionsScanByCustomerEmail(email, { maxPages = 5, perPage = 50 } = {}) {
   const target = safeStr(email).toLowerCase();
   if (!target) return [];
@@ -241,4 +256,5 @@ module.exports = {
   fetchCustomer,
   listSubscriptions,
   listSubscriptionsScanByCustomerEmail,
+  generateSubscriptionManageLink,
 };
