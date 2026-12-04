@@ -47,6 +47,9 @@ Column names must match exactly (case-sensitive where Catalyst requires it).
 15. `installers`
 16. `consent_records` (after `clients` and `users`)
 17. `client_documents` (after `clients`)
+18. `installer_jobs` (after `installers` and `subscriptions`)
+19. `promotions`
+20. `installer_incentives` (after `installers`)
 
 ---
 
@@ -142,6 +145,13 @@ Or insert manually: hash with `node scripts/hash-password.js 'YourPassword'`, th
 | start_date | Date | — | — | — | |
 | next_run_date | Date | — | — | — | |
 | subscriber_link_rowid | Var Char | 40 | — | — | subscriber link that started this subscription |
+| referred_by | Var Char | 150 | — | — | who referred this subscriber |
+| distributor | Var Char | 150 | — | — | |
+| installation_company | Var Char | 150 | — | — | often the assigned installer company |
+| allocation_date | Date | — | — | — | when the install was allocated |
+| allocation_status | Var Char | 20 | — | — | `unassigned` \| `assigned` \| `outstanding` \| `completed` |
+| promotion_rowid | Var Char | 40 | — | — | applied promotion |
+| promotion_name | Var Char | 150 | — | — | name copied when applied |
 | created_by | Var Char | 120 | — | — | staff email, or `link:<token>` |
 | created_at | DateTime | — | — | — | |
 | updated_at | DateTime | — | — | — | |
@@ -356,6 +366,64 @@ Files the subscriber uploads. Staff set the status. The file itself is an object
 | reviewed_by | Var Char | 120 | staff email |
 | created_at | DateTime | — | |
 | reviewed_at | DateTime | — | |
+
+## 18. `installer_jobs`
+
+Staff assign a subscription to an approved installer. The installer sees assigned, outstanding, and completed jobs and can add a note.
+
+| Column | Type | Max / options | Notes |
+|---|---|---|---|
+| subscription_rowid | Var Char | 40 · Search Index | |
+| client_rowid | Var Char | 40 | |
+| client_name | Var Char | 150 | |
+| installer_rowid | Var Char | 40 · Search Index | |
+| installer_name | Var Char | 150 | |
+| status | Var Char | 20 · Default `assigned` | `assigned` \| `outstanding` \| `completed` |
+| allocation_date | Date | — | |
+| note | Text | — | staff note |
+| installer_note | Text | — | note from the installer |
+| created_by | Var Char | 120 | |
+| created_at | DateTime | — | |
+| updated_at | DateTime | — | |
+
+## 19. `promotions`
+
+Commercial offers staff can apply to a subscription: a free period or a temporary price.
+
+| Column | Type | Max / options | Notes |
+|---|---|---|---|
+| name | Var Char | 150 · Search Index | |
+| promo_type | Var Char | 20 | `free_period` \| `temp_price` |
+| free_cycles | Int | Default `0` | cycles at no charge |
+| temp_amount_cents | BigInt | — | temporary price in cents |
+| starts_on | Date | — | |
+| ends_on | Date | — | |
+| note | Text | — | |
+| active | Boolean | Default `true` | |
+| created_by | Var Char | 120 | |
+| created_at | DateTime | — | |
+
+## 20. `installer_incentives`
+
+Installer payouts stay pending until a second staff action approves or rejects them.
+
+| Column | Type | Max / options | Notes |
+|---|---|---|---|
+| installer_rowid | Var Char | 40 · Search Index | |
+| installer_name | Var Char | 150 | |
+| title | Var Char | 150 | |
+| amount_cents | BigInt | — | |
+| note | Text | — | |
+| status | Var Char | 20 · Default `pending` | `pending` \| `approved` \| `rejected` |
+| created_by | Var Char | 120 | |
+| reviewed_by | Var Char | 120 | |
+| created_at | DateTime | — | |
+| reviewed_at | DateTime | — | |
+
+Also add on `subscriptions` if missing:
+
+- `referred_by`, `distributor`, `installation_company`, `allocation_date`, `allocation_status`
+- `promotion_rowid`, `promotion_name`
 
 ---
 

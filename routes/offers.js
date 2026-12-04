@@ -1,0 +1,221 @@
+"use strict";
+
+const express = require("express");
+const {
+  findByRowId,
+  findMany,
+  insertRow,
+  updateRow,
+  escapeZcql,
+  logActivity,
+} = require("../catalyst/datastore");
+const { requireAuth, requireStaff, safeStr } = require("../utils/authUtils");
+const { nowUtcForCatalyst, todayYmdSa } = require("../utils/dateUtils");
+
+const PROMO_TYPES = ["free_period", "temp_price"];
+const INCENTIVE_STATUSES = ["pending", "approved", "rejected"];
+
+function schemaHint(err) {
+  const msg = String(err?.message || err);
+  if (/promotions|installer_incentives/i.test(msg)) {
+    return `${msg}. Add the promotions and installer_incentives tables from datastore-schema.md, then try again.`;
+  }
+  return msg;
+}
+
+function createOffersRouter() {
+  const router = express.Router();
+
+  router.get("/api/promotions", requireAuth, requireStaff, async (req, res) => {
+    try {
+      const rows = await findMany(req, "promotions", "", "CREATEDTIME DESC", 200, 0);
+      return res.json({ ok: true, rows });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: schemaHint(err) });
+    }
+  });
+
+  router.post("/api/promotions", requireAuth, requireStaff, async (req, res) => {
+    try {
+      const name = safeStr(req.body?.name);
+      const promo_type = safeStr(req.body?.promo_type).toLowerCase();
+      const free_cycles = Math.max(0, Number(req.body?.free_cycles) || 0);
+      const temp_amount_cents = Math.max(0, Math.round(Number(req.body?.temp_amount_cents) || 0));
+      const starts_on = safeStr(req.body?.starts_on) || todayYmdSa();
+      const ends_on = safeStr(req.body?.ends_on);
+      const note = safeStr(req.body?.note);
+      if (!name) return res.status(400).json({ ok: false, error: "Name is required" });
+      if (!PROMO_TYPES.includes(promo_type)) {
+        return res.status(400).json({ ok: false, error: "Choose free period or temporary price" });
+      }
+      if (promo_type === "free_period" && free_cycles < 1) {
+        return res.status(400).json({ ok: false, error: "Free period needs at least one cycle" });
+      }
+      if (promo_type === "temp_price" && temp_amount_cents < 1) {
+        return res.status(400).json({ ok: false, error: "Temporary price needs an amount in cents" });
+      }
+      const row = await insertRow(req, "promotions", {
+        name,
+        promo_type,
+        free_cycles,
+        temp_amount_cents,
+        starts_on,
+        ends_on,
+        note,
+        active: true,
+        created_by: safeStr(req.user.email),
+        created_at: nowUtcForCatalyst(),
+      });
+      await logActivity(req, {
+        actor_type: req.user.role,
+        actor_email: req.user.email,
+        action: "promotion.create",
+        entity_type: "promotion",
+        entity_rowid: String(row.ROWID),
+        summary: `Created promotion ${name}`,
+      });
+      return res.status(201).json({ ok: true, promotion: row });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: schemaHint(err) });
+    }
+  });
+
+  router.post("/api/promotions/:id/active", requireAuth, requireStaff, async (req, res) => {
+    try {
+      const row = await findByRowId(req, "promotions", req.params.id);
+      if (!row) return res.status(404).json({ ok: false, error: "Promotion not found" });
+      const active = !(String(row.active) === "false" || row.active === false);
+      await updateRow(req, "promotions", row.ROWID, { active: !active });
+      return res.json({ ok: true, promotion: await findByRowId(req, "promotions", row.ROWID) });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: schemaHint(err) });
+    }
+  });
+
+  router.post("/api/subscriptions/:id/promotion", requireAuth, requireStaff, async (req, res) => {
+    try {
+      const sub = await findByRowId(req, "subscriptions", req.params.id);
+      if (!sub) return res.status(404).json({ ok: false, error: "Subscription not found" });
+      const promotion_rowid = safeStr(req.body?.promotion_rowid);
+      if (!promotion_rowid) {
+        await updateRow(req, "subscriptions", sub.ROWID, {
+          promotion_rowid: "",
+          promotion_name: "",
+          updated_at: nowUtcForCatalyst(),
+        });
+        return res.json({ ok: true, subscription: await findByRowId(req, "subscriptions", sub.ROWID) });
+      }
+      const promo = await findByRowId(req, "promotions", promotion_rowid);
+      if (!promo || String(promo.active) === "false" || promo.active === false) {
+        return res.status(400).json({ ok: false, error: "Choose an active promotion" });
+      }
+      await updateRow(req, "subscriptions", sub.ROWID, {
+        promotion_rowid: String(promo.ROWID),
+        promotion_name: safeStr(promo.name),
+        updated_at: nowUtcForCatalyst(),
+      });
+      await logActivity(req, {
+        actor_type: req.user.role,
+        actor_email: req.user.email,
+        action: "subscription.promotion",
+        entity_type: "subscription",
+        entity_rowid: String(sub.ROWID),
+        summary: `Applied promotion ${promo.name}`,
+      });
+      return res.json({ ok: true, subscription: await findByRowId(req, "subscriptions", sub.ROWID) });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: schemaHint(err) });
+    }
+  });
+
+  router.get("/api/incentives", requireAuth, requireStaff, async (req, res) => {
+    try {
+      const status = safeStr(req.query.status).toLowerCase();
+      let where = "";
+      if (status && INCENTIVE_STATUSES.includes(status)) {
+        where = `status='${escapeZcql(status)}'`;
+      }
+      const rows = await findMany(req, "installer_incentives", where, "CREATEDTIME DESC", 200, 0);
+      return res.json({ ok: true, rows });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: schemaHint(err) });
+    }
+  });
+
+  router.post("/api/incentives", requireAuth, requireStaff, async (req, res) => {
+    try {
+      const installer_rowid = safeStr(req.body?.installer_rowid);
+      const title = safeStr(req.body?.title);
+      const amount_cents = Math.max(0, Math.round(Number(req.body?.amount_cents) || 0));
+      const note = safeStr(req.body?.note);
+      if (!installer_rowid || !title) {
+        return res.status(400).json({ ok: false, error: "Installer and title are required" });
+      }
+      if (amount_cents < 1) {
+        return res.status(400).json({ ok: false, error: "Amount must be greater than zero" });
+      }
+      const installer = await findByRowId(req, "installers", installer_rowid);
+      if (!installer || safeStr(installer.status).toLowerCase() !== "approved") {
+        return res.status(400).json({ ok: false, error: "Choose an approved installer" });
+      }
+      const row = await insertRow(req, "installer_incentives", {
+        installer_rowid: String(installer.ROWID),
+        installer_name: safeStr(installer.company_name) || safeStr(installer.contact_name),
+        title,
+        amount_cents,
+        note,
+        status: "pending",
+        created_by: safeStr(req.user.email),
+        reviewed_by: "",
+        created_at: nowUtcForCatalyst(),
+        reviewed_at: "",
+      });
+      await logActivity(req, {
+        actor_type: req.user.role,
+        actor_email: req.user.email,
+        action: "incentive.create",
+        entity_type: "installer_incentive",
+        entity_rowid: String(row.ROWID),
+        summary: `Incentive pending for ${row.installer_name}: ${title}`,
+      });
+      return res.status(201).json({ ok: true, incentive: row });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: schemaHint(err) });
+    }
+  });
+
+  router.post("/api/incentives/:id/decide", requireAuth, requireStaff, async (req, res) => {
+    try {
+      const row = await findByRowId(req, "installer_incentives", req.params.id);
+      if (!row) return res.status(404).json({ ok: false, error: "Incentive not found" });
+      if (safeStr(row.status).toLowerCase() !== "pending") {
+        return res.status(400).json({ ok: false, error: "Only a pending incentive can be decided" });
+      }
+      const decision = safeStr(req.body?.decision).toLowerCase();
+      if (decision !== "approved" && decision !== "rejected") {
+        return res.status(400).json({ ok: false, error: "Choose approved or rejected" });
+      }
+      await updateRow(req, "installer_incentives", row.ROWID, {
+        status: decision,
+        reviewed_by: safeStr(req.user.email),
+        reviewed_at: nowUtcForCatalyst(),
+        note: safeStr(req.body?.note) || safeStr(row.note),
+      });
+      await logActivity(req, {
+        actor_type: req.user.role,
+        actor_email: req.user.email,
+        action: "incentive.decide",
+        entity_type: "installer_incentive",
+        entity_rowid: String(row.ROWID),
+        summary: `${decision} incentive ${row.title}`,
+      });
+      return res.json({ ok: true, incentive: await findByRowId(req, "installer_incentives", row.ROWID) });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: schemaHint(err) });
+    }
+  });
+
+  return router;
+}
+
+module.exports = { createOffersRouter };

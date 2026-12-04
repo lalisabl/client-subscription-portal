@@ -372,6 +372,38 @@ function createSubscriptionsRouter() {
     }
   });
 
+  router.put("/api/subscriptions/:id/partners", requireAuth, requireStaff, async (req, res) => {
+    try {
+      const sub = await findByRowId(req, "subscriptions", req.params.id);
+      if (!sub) return res.status(404).json({ ok: false, error: "Subscription not found" });
+      const body = req.body || {};
+      const updates = { updated_at: nowUtcForCatalyst() };
+      ["referred_by", "distributor", "installation_company", "allocation_date", "allocation_status"].forEach((key) => {
+        if (body[key] !== undefined) updates[key] = safeStr(body[key]);
+      });
+      const status = safeStr(updates.allocation_status).toLowerCase();
+      if (status && !["", "unassigned", "assigned", "outstanding", "completed"].includes(status)) {
+        return res.status(400).json({ ok: false, error: "Allocation status is not valid" });
+      }
+      await updateRow(req, "subscriptions", sub.ROWID, updates);
+      await logActivity(req, {
+        actor_type: req.user.role,
+        actor_email: req.user.email,
+        action: "subscription.partners",
+        entity_type: "subscription",
+        entity_rowid: String(sub.ROWID),
+        summary: `Updated partner allocation for subscription ${sub.ROWID}`,
+      });
+      return res.json({ ok: true, subscription: await findByRowId(req, "subscriptions", sub.ROWID) });
+    } catch (err) {
+      const msg = String(err?.message || err);
+      const error = /referred_by|distributor|installation_company|allocation_/i.test(msg)
+        ? `${msg}. Add the partner columns on subscriptions from datastore-schema.md, then try again.`
+        : msg;
+      return res.status(500).json({ ok: false, error });
+    }
+  });
+
   router.post("/api/subscriptions/:id/upgrade", requireAuth, requireStaff, async (req, res) => {
     try {
       const sub = await findByRowId(req, "subscriptions", req.params.id);
