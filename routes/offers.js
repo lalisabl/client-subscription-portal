@@ -210,17 +210,16 @@ function createOffersRouter() {
       if (!installer || safeStr(installer.status).toLowerCase() !== "approved") {
         return res.status(400).json({ ok: false, error: "Choose an approved installer" });
       }
+      // Omit empty DateTime / blank optionals — Catalyst rejects "" for reviewed_at.
       const row = await insertRow(req, "installer_incentives", {
         installer_rowid: String(installer.ROWID),
         installer_name: safeStr(installer.company_name) || safeStr(installer.contact_name),
         title,
         amount_cents,
-        note,
+        ...(note ? { note } : {}),
         status: "pending",
         created_by: safeStr(req.user.email),
-        reviewed_by: "",
         created_at: nowUtcForCatalyst(),
-        reviewed_at: "",
       });
       await logActivity(req, {
         actor_type: req.user.role,
