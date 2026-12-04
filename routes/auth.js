@@ -79,6 +79,9 @@ function createAuthRouter() {
       if (safeStr(user.status).toLowerCase() === "disabled") {
         return res.status(403).json({ ok: false, error: "Account is disabled" });
       }
+      if (safeStr(user.status).toLowerCase() === "pending") {
+        return res.status(403).json({ ok: false, error: "This account is waiting for approval" });
+      }
 
       const hash = safeStr(user.password_hash);
       const match = hash ? await bcrypt.compare(password, hash) : false;

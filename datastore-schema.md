@@ -43,6 +43,8 @@ Column names must match exactly (case-sensitive where Catalyst requires it).
 11. `settings`
 12. `notification_logs`
 13. `subscriber_links` (after `plans`)
+14. `installer_links`
+15. `installers`
 
 ---
 
@@ -80,7 +82,7 @@ Column names must match exactly (case-sensitive where Catalyst requires it).
 |---|---|---|---|---|---|
 | email | Var Char | 120 · **IsUnique** · Search Index | — | — | lowercase login email |
 | password_hash | Encrypted text | — | — | — | bcrypt hash |
-| role | Var Char | 20 | — | — | `admin` \| `staff` \| `client` |
+| role | Var Char | 20 | — | — | `admin` \| `staff` \| `client` \| `installer` |
 | name | Var Char | 120 | — | — | display name |
 | client_rowid | **Foreign Key** | — | **`clients`** | **Null** | only for `role=client`; unlink if client removed |
 | status | Var Char | 20 · Default `active` | — | — | `active` \| `disabled` |
@@ -277,6 +279,39 @@ Also add on existing tables (Console → edit table → add column):
 - `clients.client_type` (Var Char 40)
 - `clients.subscriber_link_rowid` (Var Char 40)
 - `subscriptions.subscriber_link_rowid` (Var Char 40)
+
+---
+
+## 14. `installer_links`
+
+A staff-shared URL for a **new installer**, separate from a subscriber link. Record who referred them.
+
+| Column | Type | Max / options | Notes |
+|---|---|---|---|
+| name | Var Char | 120 · Search Index | label staff see |
+| token | Var Char | 64 · **IsUnique** · Search Index | public URL segment |
+| referred_by | Var Char | 150 | person, business, or partner |
+| note | Text | — | shown on the application form |
+| active | Boolean | Default `true` | |
+| created_by | Var Char | 120 | staff email |
+| created_at | DateTime | — | |
+
+## 15. `installers`
+
+Application created from an installer link. A portal login (`users.role = installer`) is created only when staff approve it.
+
+| Column | Type | Max / options | Notes |
+|---|---|---|---|
+| installer_link_rowid | Var Char | 40 · Search Index | link they used |
+| referred_by | Var Char | 150 | copied from the link |
+| company_name | Var Char | 150 | |
+| contact_name | Var Char | 120 | |
+| email | Var Char | 120 · Search Index | |
+| phone | Var Char | 40 | |
+| password_hash | Encrypted text | — | used when the application is approved |
+| user_rowid | Var Char | 40 | set on approval |
+| status | Var Char | 20 · Default `pending` | `pending` \| `approved` \| `rejected` |
+| created_at | DateTime | — | |
 
 ---
 
