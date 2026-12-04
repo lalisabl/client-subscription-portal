@@ -319,7 +319,7 @@ Also add on existing tables (Console → edit table → add column):
 
 ## 14. `installer_links`
 
-Staff invite URL for a **new installer** (admin creates the link and shares it). Installers do not need a `referred_by` — they later invite clients via subscriber links.
+Staff invite URL for a **new installer** (admin creates the link and shares it).
 
 | Column | Type | Max / options | Notes |
 |---|---|---|---|

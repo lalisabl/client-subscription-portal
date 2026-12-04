@@ -11,7 +11,7 @@ const {
   escapeZcql,
   logActivity,
 } = require("../catalyst/datastore");
-const { requireAuth, requireStaff, requireStaffOrInstaller, safeStr, isInstaller } = require("../utils/authUtils");
+const { requireAuth, requireStaff, safeStr } = require("../utils/authUtils");
 
 function isInactiveFlag(row) {
   return row?.active === false || String(row?.active) === "false";
@@ -24,11 +24,10 @@ const { centsFromStore, zarToCents } = require("../utils/money");
 function createPlansRouter() {
   const router = express.Router();
 
-  router.get("/api/plans", requireAuth, requireStaffOrInstaller, async (req, res) => {
+  router.get("/api/plans", requireAuth, requireStaff, async (req, res) => {
     try {
       const productId = safeStr(req.query.product_rowid);
-      let active = safeStr(req.query.active);
-      if (isInstaller(req.user)) active = "true";
+      const active = safeStr(req.query.active);
       const parts = [];
       if (productId) parts.push(`product_rowid='${escapeZcql(productId)}'`);
       if (active === "true") parts.push("active = TRUE");

@@ -9,7 +9,7 @@ const {
   escapeZcql,
   logActivity,
 } = require("../catalyst/datastore");
-const { requireAuth, requireStaff, requireStaffOrInstaller, isInstaller, safeStr } = require("../utils/authUtils");
+const { requireAuth, requireStaff, safeStr } = require("../utils/authUtils");
 const { nowUtcForCatalyst, todayYmdSa } = require("../utils/dateUtils");
 const { installerProfile } = require("./jobs");
 const { resolvePromotionForBilling, nextRunAfterFreeCycles } = require("../services/promotions");
@@ -43,16 +43,9 @@ async function resolvePromotionFields(req, promotion_rowid, plan = null) {
 function createOffersRouter() {
   const router = express.Router();
 
-  router.get("/api/promotions", requireAuth, requireStaffOrInstaller, async (req, res) => {
+  router.get("/api/promotions", requireAuth, requireStaff, async (req, res) => {
     try {
       const rows = await findMany(req, "promotions", "", "CREATEDTIME DESC", 200, 0);
-      // Installers only need active offers for client invite links.
-      if (isInstaller(req.user)) {
-        const active = (rows || []).filter(
-          (row) => String(row.active) !== "false" && row.active !== false,
-        );
-        return res.json({ ok: true, rows: active });
-      }
       return res.json({ ok: true, rows });
     } catch (err) {
       return res.status(500).json({ ok: false, error: schemaHint(err) });
@@ -99,6 +92,53 @@ function createOffersRouter() {
         summary: `Created promotion ${name}`,
       });
       return res.status(201).json({ ok: true, promotion: row });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: schemaHint(err) });
+    }
+  });
+
+  router.patch("/api/promotions/:id", requireAuth, requireStaff, async (req, res) => {
+    try {
+      const existing = await findByRowId(req, "promotions", req.params.id);
+      if (!existing) return res.status(404).json({ ok: false, error: "Promotion not found" });
+
+      const name = safeStr(req.body?.name);
+      const promo_type = safeStr(req.body?.promo_type).toLowerCase();
+      const free_cycles = Math.max(0, Number(req.body?.free_cycles) || 0);
+      const temp_amount_cents = Math.max(0, Math.round(Number(req.body?.temp_amount_cents) || 0));
+      const starts_on = safeStr(req.body?.starts_on) || todayYmdSa();
+      const ends_on = safeStr(req.body?.ends_on);
+      const note = safeStr(req.body?.note);
+      if (!name) return res.status(400).json({ ok: false, error: "Name is required" });
+      if (!PROMO_TYPES.includes(promo_type)) {
+        return res.status(400).json({ ok: false, error: "Choose free period or temporary price" });
+      }
+      if (promo_type === "free_period" && free_cycles < 1) {
+        return res.status(400).json({ ok: false, error: "Free period needs at least one cycle" });
+      }
+      if (promo_type === "temp_price" && temp_amount_cents < 1) {
+        return res.status(400).json({ ok: false, error: "Temporary price needs an amount in cents" });
+      }
+
+      await updateRow(req, "promotions", existing.ROWID, {
+        name,
+        promo_type,
+        free_cycles,
+        temp_amount_cents,
+        starts_on,
+        ends_on,
+        note,
+      });
+      const promotion = await findByRowId(req, "promotions", existing.ROWID);
+      await logActivity(req, {
+        actor_type: req.user.role,
+        actor_email: req.user.email,
+        action: "promotion.update",
+        entity_type: "promotion",
+        entity_rowid: String(existing.ROWID),
+        summary: `Updated promotion ${name}`,
+      });
+      return res.json({ ok: true, promotion });
     } catch (err) {
       return res.status(500).json({ ok: false, error: schemaHint(err) });
     }
