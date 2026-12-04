@@ -15,13 +15,18 @@ const {
 } = require("../catalyst/datastore");
 const { requireAuth, requireStaffOrInstaller, safeStr, signToken, isStaff, isInstaller } = require("../utils/authUtils");
 const { nowUtcForCatalyst, todayYmdSa } = require("../utils/dateUtils");
-const { createInvoiceForSubscription } = require("../services/invoices");
+const { createInvoiceForSubscription, markInvoicePaid } = require("../services/invoices");
 const { preparePaystackCheckout, shouldUsePaystackSubscriptionCheckout } = require("../services/checkout");
 const { preparePaystackForNewSubscription } = require("../services/paystackSubscriptions");
 const { sendClientCredentialsEmail } = require("../services/email");
 const { CLIENT_TYPES, propertyFromBody } = require("../utils/clientProperty");
 const { NOTICE_VERSION, noticesPayload } = require("../content/notices");
 const { resolvePromotionFields } = require("./offers");
+const {
+  loadPromotion,
+  publicPromotionPayload,
+  nextRunAfterFreeCycles,
+} = require("../services/promotions");
 
 function portalBase() {
   return safeStr(process.env.PORTAL_BASE_URL || "http://localhost:5173").replace(/\/+$/, "");
@@ -470,12 +475,18 @@ function createSubscriberLinksRouter() {
       if (!plan || String(plan.active) === "false") {
         return res.status(404).json({ ok: false, error: "This plan is no longer available" });
       }
+      let promotion = null;
+      if (safeStr(link.promotion_rowid)) {
+        const promo = await loadPromotion(req, link.promotion_rowid).catch(() => null);
+        promotion = publicPromotionPayload(promo, plan);
+      }
       return res.json({
         ok: true,
         link: {
           name: link.name,
           note: link.note || "",
-          promotion_name: safeStr(link.promotion_name),
+          promotion_name: promotion?.name || safeStr(link.promotion_name),
+          promotion,
         },
         plan: {
           name: plan.name,
@@ -588,40 +599,82 @@ function createSubscriberLinksRouter() {
           referred_by = installerLabel(creatorInstaller);
         }
       }
+
+      let promoResolved = {
+        promotion_rowid: "",
+        promotion_name: "",
+        amount_cents: Math.round(Number(plan.amount_cents) || 0),
+        opening_amount_cents: Math.round(Number(plan.amount_cents) || 0),
+        summary: "",
+        promo: null,
+      };
+      if (safeStr(link.promotion_rowid)) {
+        try {
+          promoResolved = await resolvePromotionFields(req, link.promotion_rowid, plan);
+        } catch {
+          // Link may still carry a stale name if the offer was deactivated — keep the stamp, charge full price.
+          promoResolved.promotion_rowid = safeStr(link.promotion_rowid);
+          promoResolved.promotion_name = safeStr(link.promotion_name);
+        }
+      }
+
+      const frequency = Number(plan.frequency || 3);
+      let next_run_date = start_date;
+      let status = "pending";
+      const promoType = safeStr(promoResolved.promo?.promo_type).toLowerCase();
+      if (promoType === "free_period") {
+        const cycles = Math.max(0, Math.round(Number(promoResolved.promo.free_cycles) || 0));
+        if (cycles >= 1) next_run_date = nextRunAfterFreeCycles(frequency, start_date, cycles);
+      }
+
       const sub = await insertRow(req, "subscriptions", {
         client_rowid: String(client.ROWID),
         plan_rowid: String(plan.ROWID),
         subscriber_link_rowid: String(link.ROWID),
-        status: "pending",
+        status,
         paystack_authorization_code: "",
-        amount_cents: Math.round(Number(plan.amount_cents) || 0),
-        frequency: Number(plan.frequency || 3),
+        amount_cents: promoResolved.amount_cents,
+        frequency,
         cycles: Number(plan.cycles || 0),
         start_date,
-        next_run_date: start_date,
+        next_run_date,
         referred_by,
-        promotion_rowid: safeStr(link.promotion_rowid),
-        promotion_name: safeStr(link.promotion_name),
+        promotion_rowid: promoResolved.promotion_rowid || safeStr(link.promotion_rowid),
+        promotion_name: promoResolved.promotion_name || safeStr(link.promotion_name),
         created_by: `link:${link.token}`,
         created_at: nowUtcForCatalyst(),
         updated_at: nowUtcForCatalyst(),
       });
       created.subId = String(sub.ROWID);
 
+      const opening = Math.max(0, Math.round(Number(promoResolved.opening_amount_cents) || 0));
       const invoice = await createInvoiceForSubscription(req, {
-        subscription: { ...sub, ROWID: sub.ROWID },
+        subscription: { ...sub, ROWID: sub.ROWID, amount_cents: opening },
         client,
         plan,
         status: "sent",
+        amountCents: opening,
+        lineDescription: promoResolved.summary
+          ? `${safeStr(plan.name) || "Subscription"} — ${promoResolved.summary}`
+          : undefined,
       });
       created.invoiceId = String(invoice.ROWID);
 
-      await preparePaystackCheckout(req, {
-        client,
-        plan,
-        sub: { ...sub, ROWID: sub.ROWID },
-        usePaystackSubscription: shouldUsePaystackSubscriptionCheckout(sub),
-      });
+      if (opening === 0) {
+        await markInvoicePaid(req, invoice, { provider_id: "promo-free" });
+        await updateRow(req, "subscriptions", sub.ROWID, {
+          status: "active",
+          updated_at: nowUtcForCatalyst(),
+        });
+        sub.status = "active";
+      } else {
+        await preparePaystackCheckout(req, {
+          client,
+          plan,
+          sub: { ...sub, ROWID: sub.ROWID },
+          usePaystackSubscription: shouldUsePaystackSubscriptionCheckout(sub),
+        });
+      }
 
       const tokenJwt = signToken(
         {
@@ -664,7 +717,15 @@ function createSubscriberLinksRouter() {
           client_rowid: String(client.ROWID),
           status: "active",
         },
-        subscription: { ROWID: sub.ROWID },
+        subscription: {
+          ROWID: sub.ROWID,
+          status: sub.status,
+          amount_cents: promoResolved.amount_cents,
+          promotion_name: promoResolved.promotion_name || safeStr(link.promotion_name),
+          promotion_summary: promoResolved.summary || "",
+          opening_amount_cents: opening,
+        },
+        promotion: promoResolved.public || null,
       });
     } catch (err) {
       if (created.consentId) await deleteRow(req, "consent_records", created.consentId).catch(() => {});

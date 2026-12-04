@@ -18,7 +18,7 @@ const {
   preparePaystackCheckout,
   shouldUsePaystackSubscriptionCheckout,
 } = require("../services/checkout");
-const { createInvoiceForSubscription } = require("../services/invoices");
+const { createInvoiceForSubscription, markInvoicePaid } = require("../services/invoices");
 const { parseListPagination, listMeta } = require("../utils/pagination");
 const {
   ensurePaystackPlan,
@@ -29,6 +29,7 @@ const {
   resolveAndPersistPaystackSubscriptionLink,
 } = require("../services/paystackSubscriptions");
 const { resolvePromotionFields } = require("./offers");
+const { nextRunAfterFreeCycles } = require("../services/promotions");
 const {
   listSubscriptionAddons,
   recalculateSubscriptionAmount,
@@ -154,11 +155,29 @@ function createSubscriptionsRouter() {
       const frequency = Number(req.body?.frequency != null ? req.body.frequency : plan.frequency || 3);
       const cycles = Number(req.body?.cycles != null ? req.body.cycles : plan.cycles || 0);
 
-      let promoFields = { promotion_rowid: "", promotion_name: "" };
+      let promoFields = {
+        promotion_rowid: "",
+        promotion_name: "",
+        amount_cents,
+        opening_amount_cents: amount_cents,
+        summary: "",
+        promo: null,
+      };
       try {
-        promoFields = await resolvePromotionFields(req, req.body?.promotion_rowid);
+        promoFields = await resolvePromotionFields(req, req.body?.promotion_rowid, plan);
       } catch (promoErr) {
         return res.status(promoErr.status || 400).json({ ok: false, error: String(promoErr.message || promoErr) });
+      }
+
+      const usePromoAmounts = Boolean(promoFields.promotion_rowid) && req.body?.amount_cents == null;
+      const billedAmount = usePromoAmounts ? promoFields.amount_cents : amount_cents;
+      const openingAmount = usePromoAmounts ? promoFields.opening_amount_cents : billedAmount;
+
+      let next_run_date = start_date;
+      const promoType = String(promoFields.promo?.promo_type || "").toLowerCase();
+      if (promoType === "free_period") {
+        const freeCycles = Math.max(0, Math.round(Number(promoFields.promo.free_cycles) || 0));
+        if (freeCycles >= 1) next_run_date = nextRunAfterFreeCycles(frequency, start_date, freeCycles);
       }
 
       const sub = await insertRow(req, "subscriptions", {
@@ -166,11 +185,11 @@ function createSubscriptionsRouter() {
         plan_rowid,
         status: "pending",
         paystack_authorization_code: "",
-        amount_cents,
+        amount_cents: billedAmount,
         frequency,
         cycles,
         start_date,
-        next_run_date: start_date,
+        next_run_date,
         promotion_rowid: promoFields.promotion_rowid,
         promotion_name: promoFields.promotion_name,
         created_by: safeStr(req.user.email),
@@ -181,11 +200,23 @@ function createSubscriptionsRouter() {
       let invoice;
       try {
         invoice = await createInvoiceForSubscription(req, {
-          subscription: { ...sub, ROWID: sub.ROWID },
+          subscription: { ...sub, ROWID: sub.ROWID, amount_cents: openingAmount },
           client,
           plan,
           status: "sent",
+          amountCents: openingAmount,
+          lineDescription: promoFields.summary
+            ? `${safeStr(plan.name) || "Subscription"} — ${promoFields.summary}`
+            : undefined,
         });
+        if (openingAmount === 0) {
+          await markInvoicePaid(req, invoice, { provider_id: "promo-free" });
+          await updateRow(req, "subscriptions", sub.ROWID, {
+            status: "active",
+            updated_at: nowUtcForCatalyst(),
+          });
+          sub.status = "active";
+        }
       } catch (invErr) {
         await deleteRow(req, "subscriptions", sub.ROWID).catch(() => {});
         return res.status(500).json({
@@ -195,22 +226,24 @@ function createSubscriptionsRouter() {
       }
 
       let paystack_checkout;
-      try {
-        paystack_checkout = await preparePaystackCheckout(req, {
-          client,
-          plan,
-          sub: { ...sub, ROWID: sub.ROWID },
-          usePaystackSubscription: shouldUsePaystackSubscriptionCheckout(sub),
-        });
-      } catch (checkoutErr) {
-        await deleteRow(req, "subscriptions", sub.ROWID).catch(() => {});
-        if (invoice?.ROWID) {
-          await deleteRow(req, "invoices", invoice.ROWID).catch(() => {});
+      if (openingAmount > 0) {
+        try {
+          paystack_checkout = await preparePaystackCheckout(req, {
+            client,
+            plan,
+            sub: { ...sub, ROWID: sub.ROWID },
+            usePaystackSubscription: shouldUsePaystackSubscriptionCheckout(sub),
+          });
+        } catch (checkoutErr) {
+          await deleteRow(req, "subscriptions", sub.ROWID).catch(() => {});
+          if (invoice?.ROWID) {
+            await deleteRow(req, "invoices", invoice.ROWID).catch(() => {});
+          }
+          return res.status(502).json({
+            ok: false,
+            error: `Subscription not created: ${String(checkoutErr?.message || checkoutErr)}`,
+          });
         }
-        return res.status(502).json({
-          ok: false,
-          error: `Subscription not created: ${String(checkoutErr?.message || checkoutErr)}`,
-        });
       }
 
       await logActivity(req, {
@@ -219,7 +252,9 @@ function createSubscriptionsRouter() {
         action: "subscription.create",
         entity_type: "subscription",
         entity_rowid: String(sub.ROWID),
-        summary: `Created subscription for ${client.name} / ${plan.name}`,
+        summary: promoFields.promotion_name
+          ? `Created subscription for ${client.name} / ${plan.name} with ${promoFields.promotion_name}`
+          : `Created subscription for ${client.name} / ${plan.name}`,
       });
 
       return res.status(201).json({
@@ -229,7 +264,9 @@ function createSubscriptionsRouter() {
         paystack_plan_code: plan.paystack_plan_code,
         paystack_checkout,
         message:
-          "Subscription created. Customer must complete Pay with Paystack once; Paystack will then create the recurring subscription (SUB_…).",
+          openingAmount === 0
+            ? "Subscription created. Opening period is covered by the promotion — no payment due yet."
+            : "Subscription created. Customer must complete Pay with Paystack once; Paystack will then create the recurring subscription (SUB_…).",
       });
     } catch (err) {
       console.error("subscription_create_error", err);

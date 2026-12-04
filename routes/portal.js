@@ -110,6 +110,23 @@ function createPortalRouter() {
       } catch (addonErr) {
         if (!/subscription_addons/i.test(String(addonErr?.message || addonErr))) throw addonErr;
       }
+      let promotion = null;
+      if (safeStr(sub.promotion_rowid)) {
+        try {
+          const { loadPromotion, publicPromotionPayload } = require("../services/promotions");
+          const promo = await loadPromotion(req, sub.promotion_rowid);
+          promotion = publicPromotionPayload(promo, plan) || {
+            name: safeStr(sub.promotion_name),
+            summary: safeStr(sub.promotion_name),
+          };
+        } catch {
+          if (safeStr(sub.promotion_name)) {
+            promotion = { name: safeStr(sub.promotion_name), summary: safeStr(sub.promotion_name) };
+          }
+        }
+      } else if (safeStr(sub.promotion_name)) {
+        promotion = { name: safeStr(sub.promotion_name), summary: safeStr(sub.promotion_name) };
+      }
       return res.json({
         ok: true,
         subscription: {
@@ -117,6 +134,7 @@ function createPortalRouter() {
           plan,
           client: client ? { ROWID: client.ROWID, name: client.name, email: client.email } : null,
           amount_label: formatZAR(sub.amount_cents),
+          promotion,
         },
         invoices,
         addons,
@@ -178,10 +196,23 @@ function createPortalRouter() {
         100,
         0
       );
+      const { loadPromotion, publicPromotionPayload } = require("../services/promotions");
       const enriched = [];
       for (const sub of rows) {
         const plan = await findByRowId(req, "plans", sub.plan_rowid);
-        enriched.push({ ...sub, plan, amount_label: formatZAR(sub.amount_cents) });
+        let promotion = null;
+        if (safeStr(sub.promotion_rowid)) {
+          try {
+            const promo = await loadPromotion(req, sub.promotion_rowid);
+            promotion = publicPromotionPayload(promo, plan);
+          } catch {
+            promotion = null;
+          }
+        }
+        if (!promotion && safeStr(sub.promotion_name)) {
+          promotion = { name: safeStr(sub.promotion_name), summary: safeStr(sub.promotion_name) };
+        }
+        enriched.push({ ...sub, plan, amount_label: formatZAR(sub.amount_cents), promotion });
       }
       return res.json({ ok: true, rows: enriched });
     } catch (err) {

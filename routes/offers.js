@@ -12,6 +12,8 @@ const {
 const { requireAuth, requireStaff, requireStaffOrInstaller, isInstaller, safeStr } = require("../utils/authUtils");
 const { nowUtcForCatalyst, todayYmdSa } = require("../utils/dateUtils");
 const { installerProfile } = require("./jobs");
+const { resolvePromotionForBilling, nextRunAfterFreeCycles } = require("../services/promotions");
+const { createInvoiceForSubscription, markInvoicePaid } = require("../services/invoices");
 
 const PROMO_TYPES = ["free_period", "temp_price"];
 const INCENTIVE_STATUSES = ["pending", "approved", "rejected"];
@@ -25,18 +27,16 @@ function schemaHint(err) {
 }
 
 /** Resolve optional promotion_rowid into fields for subscriptions / subscriber links. */
-async function resolvePromotionFields(req, promotion_rowid) {
-  const id = safeStr(promotion_rowid);
-  if (!id) return { promotion_rowid: "", promotion_name: "" };
-  const promo = await findByRowId(req, "promotions", id);
-  if (!promo || String(promo.active) === "false" || promo.active === false) {
-    const err = new Error("Choose an active promotion");
-    err.status = 400;
-    throw err;
-  }
+async function resolvePromotionFields(req, promotion_rowid, plan = null) {
+  const resolved = await resolvePromotionForBilling(req, promotion_rowid, plan);
   return {
-    promotion_rowid: String(promo.ROWID),
-    promotion_name: safeStr(promo.name),
+    promotion_rowid: resolved.promotion_rowid,
+    promotion_name: resolved.promotion_name,
+    promo: resolved.promo,
+    amount_cents: resolved.amount_cents,
+    opening_amount_cents: resolved.opening_amount_cents,
+    summary: resolved.summary,
+    public: resolved.public,
   };
 }
 
@@ -120,35 +120,90 @@ function createOffersRouter() {
     try {
       const sub = await findByRowId(req, "subscriptions", req.params.id);
       if (!sub) return res.status(404).json({ ok: false, error: "Subscription not found" });
+      const plan = sub.plan_rowid ? await findByRowId(req, "plans", sub.plan_rowid) : null;
       const promotion_rowid = safeStr(req.body?.promotion_rowid);
       if (!promotion_rowid) {
+        const restore = plan ? Math.round(Number(plan.amount_cents) || 0) : Math.round(Number(sub.amount_cents) || 0);
         await updateRow(req, "subscriptions", sub.ROWID, {
           promotion_rowid: "",
           promotion_name: "",
+          amount_cents: restore,
           updated_at: nowUtcForCatalyst(),
         });
         return res.json({ ok: true, subscription: await findByRowId(req, "subscriptions", sub.ROWID) });
       }
-      const promo = await findByRowId(req, "promotions", promotion_rowid);
-      if (!promo || String(promo.active) === "false" || promo.active === false) {
-        return res.status(400).json({ ok: false, error: "Choose an active promotion" });
-      }
-      await updateRow(req, "subscriptions", sub.ROWID, {
-        promotion_rowid: String(promo.ROWID),
-        promotion_name: safeStr(promo.name),
+      const resolved = await resolvePromotionFields(req, promotion_rowid, plan);
+      const updates = {
+        promotion_rowid: resolved.promotion_rowid,
+        promotion_name: resolved.promotion_name,
+        amount_cents: resolved.amount_cents,
         updated_at: nowUtcForCatalyst(),
-      });
+      };
+      const type = safeStr(resolved.promo?.promo_type).toLowerCase();
+      if (type === "free_period") {
+        const cycles = Math.max(0, Math.round(Number(resolved.promo.free_cycles) || 0));
+        if (cycles >= 1) {
+          updates.next_run_date = nextRunAfterFreeCycles(
+            sub.frequency || plan?.frequency,
+            sub.start_date || todayYmdSa(),
+            cycles,
+          );
+        }
+      }
+      await updateRow(req, "subscriptions", sub.ROWID, updates);
+
+      // Replace unpaid opening invoice with the promotional charge when still pending payment.
+      try {
+        const unpaid = await findMany(
+          req,
+          "invoices",
+          `subscription_rowid='${escapeZcql(String(sub.ROWID))}' AND status!='paid'`,
+          "CREATEDTIME DESC",
+          1,
+          0,
+        );
+        if (unpaid[0] && String(sub.status || "").toLowerCase() === "pending") {
+          const client = await findByRowId(req, "clients", sub.client_rowid);
+          const opening = resolved.opening_amount_cents;
+          if (Math.round(Number(unpaid[0].total_cents) || 0) !== opening) {
+            await updateRow(req, "invoices", unpaid[0].ROWID, {
+              status: "failed",
+            }).catch(() => {});
+            const invoice = await createInvoiceForSubscription(req, {
+              subscription: { ...sub, amount_cents: opening, ROWID: sub.ROWID },
+              client,
+              plan,
+              status: "sent",
+              amountCents: opening,
+              lineDescription:
+                type === "free_period"
+                  ? `${safeStr(plan?.name) || "Subscription"} — ${resolved.summary || "Free period"}`
+                  : undefined,
+            });
+            if (opening === 0) {
+              await markInvoicePaid(req, invoice, { provider_id: "promo-free" });
+              await updateRow(req, "subscriptions", sub.ROWID, {
+                status: "active",
+                updated_at: nowUtcForCatalyst(),
+              });
+            }
+          }
+        }
+      } catch (invoiceErr) {
+        console.error("subscription_promotion_invoice_adjust", String(invoiceErr?.message || invoiceErr));
+      }
+
       await logActivity(req, {
         actor_type: req.user.role,
         actor_email: req.user.email,
         action: "subscription.promotion",
         entity_type: "subscription",
         entity_rowid: String(sub.ROWID),
-        summary: `Applied promotion ${promo.name}`,
+        summary: `Applied promotion ${resolved.promotion_name}${resolved.summary ? ` (${resolved.summary})` : ""}`,
       });
       return res.json({ ok: true, subscription: await findByRowId(req, "subscriptions", sub.ROWID) });
     } catch (err) {
-      return res.status(500).json({ ok: false, error: schemaHint(err) });
+      return res.status(err.status || 500).json({ ok: false, error: schemaHint(err) });
     }
   });
 

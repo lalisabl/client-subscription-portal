@@ -97,11 +97,16 @@ function calcVat({ amountCents, vatRate, vatInclusive }) {
   return { subtotal_cents: amount, vat_cents: vat, total_cents: amount + vat };
 }
 
-async function createInvoiceForSubscription(req, { subscription, client, plan, status = "sent" }) {
+async function createInvoiceForSubscription(
+  req,
+  { subscription, client, plan, status = "sent", amountCents, lineDescription },
+) {
   const vatRate = await getVatRate(req);
   const vatInclusive = String(plan?.vat_inclusive) === "true" || plan?.vat_inclusive === true;
+  const baseAmount =
+    amountCents != null ? amountCents : subscription.amount_cents || plan?.amount_cents;
   const amounts = calcVat({
-    amountCents: subscription.amount_cents || plan?.amount_cents,
+    amountCents: baseAmount,
     vatRate,
     vatInclusive,
   });
@@ -128,9 +133,12 @@ async function createInvoiceForSubscription(req, { subscription, client, plan, s
   });
 
   const invoiceRowId = invoice.ROWID || invoice.rowid;
+  const description =
+    safeStr(lineDescription) ||
+    `${safeStr(plan?.name) || "Subscription"} (${frequencyLabel(subscription.frequency || plan?.frequency)})`;
   await insertRow(req, "invoice_line_items", {
     invoice_rowid: String(invoiceRowId),
-    description: `${safeStr(plan?.name) || "Subscription"} (${frequencyLabel(subscription.frequency || plan?.frequency)})`,
+    description,
     qty: 1,
     unit_amount_cents: amounts.subtotal_cents,
     vat_rate: vatRate,
