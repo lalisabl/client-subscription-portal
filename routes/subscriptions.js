@@ -403,6 +403,54 @@ function createSubscriptionsRouter() {
     }
   });
 
+  /**
+   * Permanent delete for inactive subscriptions only (pending / cancelled / failed).
+   * Invoices/payments stay (subscription_rowid nulls if FK allows). Active/paused must be cancelled first.
+   */
+  router.delete("/api/subscriptions/:id", requireAuth, requireStaff, async (req, res) => {
+    try {
+      const sub = await findByRowId(req, "subscriptions", req.params.id);
+      if (!sub) return res.status(404).json({ ok: false, error: "Subscription not found" });
+      const status = safeStr(sub.status).toLowerCase();
+      if (!["pending", "cancelled", "failed"].includes(status)) {
+        return res.status(400).json({
+          ok: false,
+          error: "Only pending, cancelled, or failed subscriptions can be deleted. Cancel an active subscription first.",
+        });
+      }
+      try {
+        const jobs = await findMany(
+          req,
+          "installer_jobs",
+          `subscription_rowid='${escapeZcql(sub.ROWID)}'`,
+          "CREATEDTIME DESC",
+          5,
+          0,
+        );
+        if (jobs.length) {
+          return res.status(400).json({
+            ok: false,
+            error: "This subscription still has installer jobs. Remove those jobs first.",
+          });
+        }
+      } catch (jobErr) {
+        if (!/installer_jobs/i.test(String(jobErr?.message || jobErr))) throw jobErr;
+      }
+      await deleteRow(req, "subscriptions", sub.ROWID);
+      await logActivity(req, {
+        actor_type: req.user.role,
+        actor_email: req.user.email,
+        action: "subscription.delete",
+        entity_type: "subscription",
+        entity_rowid: String(sub.ROWID),
+        summary: `Permanently deleted ${status} subscription ${sub.ROWID}`,
+      });
+      return res.json({ ok: true });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: String(err?.message || err) });
+    }
+  });
+
   router.put("/api/subscriptions/:id/partners", requireAuth, requireStaff, async (req, res) => {
     try {
       const sub = await findByRowId(req, "subscriptions", req.params.id);

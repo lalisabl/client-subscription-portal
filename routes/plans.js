@@ -7,10 +7,15 @@ const {
   countRows,
   insertRow,
   updateRow,
+  deleteRow,
   escapeZcql,
   logActivity,
 } = require("../catalyst/datastore");
 const { requireAuth, requireStaff, requireStaffOrInstaller, safeStr, isInstaller } = require("../utils/authUtils");
+
+function isInactiveFlag(row) {
+  return row?.active === false || String(row?.active) === "false";
+}
 const { nowUtcForCatalyst } = require("../utils/dateUtils");
 const { parseListPagination, listMeta } = require("../utils/pagination");
 const { ensurePaystackPlan } = require("../services/paystackSubscriptions");
@@ -140,6 +145,43 @@ function createPlansRouter() {
         console.error("paystack_plan_sync_failed", psErr);
       }
       return res.json({ ok: true, plan });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: String(err?.message || err) });
+    }
+  });
+
+  /** Permanent delete — only when inactive and unused by subscriptions. */
+  router.delete("/api/plans/:id", requireAuth, requireStaff, async (req, res) => {
+    try {
+      const plan = await findByRowId(req, "plans", req.params.id);
+      if (!plan) return res.status(404).json({ ok: false, error: "Plan not found" });
+      if (!isInactiveFlag(plan)) {
+        return res.status(400).json({ ok: false, error: "Deactivate the plan before deleting it" });
+      }
+      const subs = await findMany(
+        req,
+        "subscriptions",
+        `plan_rowid='${escapeZcql(req.params.id)}'`,
+        "CREATEDTIME DESC",
+        20,
+        0,
+      );
+      if (subs.length) {
+        return res.status(400).json({
+          ok: false,
+          error: `This plan is used by ${subs.length} subscription(s). Remove those first.`,
+        });
+      }
+      await deleteRow(req, "plans", plan.ROWID);
+      await logActivity(req, {
+        actor_type: req.user.role,
+        actor_email: req.user.email,
+        action: "plan.delete",
+        entity_type: "plan",
+        entity_rowid: String(plan.ROWID),
+        summary: `Permanently deleted plan ${plan.name}`,
+      });
+      return res.json({ ok: true });
     } catch (err) {
       return res.status(500).json({ ok: false, error: String(err?.message || err) });
     }

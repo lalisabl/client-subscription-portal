@@ -7,9 +7,14 @@ const {
   countRows,
   insertRow,
   updateRow,
+  deleteRow,
   escapeZcql,
   logActivity,
 } = require("../catalyst/datastore");
+
+function isInactiveFlag(row) {
+  return row?.active === false || String(row?.active) === "false";
+}
 const { requireAuth, requireStaff, safeStr } = require("../utils/authUtils");
 const { nowUtcForCatalyst } = require("../utils/dateUtils");
 const { parseListPagination, listMeta } = require("../utils/pagination");
@@ -91,6 +96,43 @@ function createProductsRouter() {
       await updateRow(req, "products", req.params.id, updates);
       const product = await findByRowId(req, "products", req.params.id);
       return res.json({ ok: true, product });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: String(err?.message || err) });
+    }
+  });
+
+  /** Permanent delete — only when inactive and no linked plans remain. */
+  router.delete("/api/products/:id", async (req, res) => {
+    try {
+      const product = await findByRowId(req, "products", req.params.id);
+      if (!product) return res.status(404).json({ ok: false, error: "Product not found" });
+      if (!isInactiveFlag(product)) {
+        return res.status(400).json({ ok: false, error: "Deactivate the product before deleting it" });
+      }
+      const plans = await findMany(
+        req,
+        "plans",
+        `product_rowid='${escapeZcql(req.params.id)}'`,
+        "CREATEDTIME DESC",
+        50,
+        0,
+      );
+      if (plans.length) {
+        return res.status(400).json({
+          ok: false,
+          error: `Delete or move the ${plans.length} linked plan(s) first`,
+        });
+      }
+      await deleteRow(req, "products", product.ROWID);
+      await logActivity(req, {
+        actor_type: req.user.role,
+        actor_email: req.user.email,
+        action: "product.delete",
+        entity_type: "product",
+        entity_rowid: String(product.ROWID),
+        summary: `Permanently deleted product ${product.name}`,
+      });
+      return res.json({ ok: true });
     } catch (err) {
       return res.status(500).json({ ok: false, error: String(err?.message || err) });
     }
