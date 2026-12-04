@@ -51,6 +51,7 @@ Column names must match exactly (case-sensitive where Catalyst requires it).
 19. `promotions`
 20. `installer_incentives` (after `installers`)
 21. `job_evidence` (after `installer_jobs`)
+22. `subscription_addons` (after `subscriptions`)
 
 ---
 
@@ -457,6 +458,30 @@ Photos or documents an installer uploads as completion evidence for a job. Files
 | uploaded_by | Var Char | 120 | |
 | created_at | DateTime | — | |
 
+## 22. `subscription_addons` _(after `subscriptions`)_
+
+Extra products, services, plan features, or licences attached to an existing subscription. Soft-remove keeps the row for audit; invoice/payment history is never deleted.
+
+| Column | Type | Max / options | Parent table | On Delete | Notes |
+|---|---|---|---|---|---|
+| subscription_rowid | **Foreign Key** | Search Index | **`subscriptions`** | **Cascade** | parent subscription; rows die with the sub |
+| item_type | Var Char | 20 | — | — | `plan` \| `product` \| `custom` |
+| plan_rowid | Var Char | 40 | — | — | when adding a plan feature |
+| product_rowid | Var Char | 40 | — | — | when adding a product / licence |
+| name | Var Char | 150 · Search Index | — | — | display name |
+| note | Text | — | — | — | e.g. licence description (“5-user licence”) |
+| quantity | Int | Default `1` | — | — | |
+| unit_amount_cents | BigInt | — | — | — | price per unit |
+| line_amount_cents | BigInt | — | — | — | quantity × unit |
+| billing_type | Var Char | 20 · Default `recurring` | — | — | `recurring` \| `once_off` |
+| status | Var Char | 20 · Default `active` | — | — | `active` \| `removed` |
+| removed_at | DateTime | — | — | — | set on soft-remove |
+| removed_by | Var Char | 120 | — | — | staff email |
+| created_by | Var Char | 120 | — | — | |
+| created_at | DateTime | — | — | — | |
+
+Recurring active add-ons are included in `subscriptions.amount_cents` (base plan + recurring add-ons). Removing an add-on recalculates that total; past invoices stay unchanged.
+
 ---
 
 ## Foreign keys summary
@@ -473,6 +498,7 @@ Photos or documents an installer uploads as completion evidence for a job. Files
 | `payments` | `invoice_rowid` | `invoices` | **Cascade** | Payments belong to invoice |
 | `payments` | `subscription_rowid` | `subscriptions` | **Null** | Keep payment history |
 | `payments` | `client_rowid` | `clients` | **Null** | Keep payment history |
+| `subscription_addons` | `subscription_rowid` | `subscriptions` | **Cascade** | Add-ons belong to the subscription |
 
 ```
 products ──Cascade──► plans

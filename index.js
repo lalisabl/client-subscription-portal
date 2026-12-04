@@ -39,6 +39,7 @@ const { createInstallerLinksRouter } = require("./routes/installerLinks");
 const { createDocumentsRouter } = require("./routes/documents");
 const { createJobsRouter } = require("./routes/jobs");
 const { createOffersRouter } = require("./routes/offers");
+const { createSubscriptionAddonsRouter } = require("./routes/subscriptionAddons");
 
 const app = express();
 
@@ -127,6 +128,7 @@ app.use(createInstallerLinksRouter());
 app.use(createDocumentsRouter());
 app.use(createJobsRouter());
 app.use(createOffersRouter());
+app.use(createSubscriptionAddonsRouter());
 
 app.use((err, req, res, next) => {
   console.error("unhandled_error", err);

@@ -29,6 +29,10 @@ const {
   resolveAndPersistPaystackSubscriptionLink,
 } = require("../services/paystackSubscriptions");
 const { resolvePromotionFields } = require("./offers");
+const {
+  listSubscriptionAddons,
+  recalculateSubscriptionAmount,
+} = require("../services/subscriptionAddons");
 
 function createSubscriptionsRouter() {
   const router = express.Router();
@@ -100,7 +104,24 @@ function createSubscriptionsRouter() {
         50,
         0
       );
-      return res.json({ ok: true, subscription: { ...sub, client, plan }, invoices });
+      let addons = [];
+      let addon_totals = null;
+      try {
+        addons = await listSubscriptionAddons(req, sub.ROWID);
+        addon_totals = await recalculateSubscriptionAmount(req, sub, addons);
+      } catch (addonErr) {
+        if (!/subscription_addons/i.test(String(addonErr?.message || addonErr))) throw addonErr;
+      }
+      const fresh = addon_totals
+        ? await findByRowId(req, "subscriptions", sub.ROWID)
+        : sub;
+      return res.json({
+        ok: true,
+        subscription: { ...fresh, client, plan },
+        invoices,
+        addons,
+        addon_totals,
+      });
     } catch (err) {
       return res.status(500).json({ ok: false, error: String(err?.message || err) });
     }
@@ -422,15 +443,21 @@ function createSubscriptionsRouter() {
       const plan = plan_rowid ? await findByRowId(req, "plans", plan_rowid) : null;
       if (!plan) return res.status(400).json({ ok: false, error: "New plan required" });
 
-      const amount_cents = Math.round(Number(plan.amount_cents));
       const frequency = Number(plan.frequency || 3);
       await updateRow(req, "subscriptions", sub.ROWID, {
         plan_rowid: plan.ROWID,
-        amount_cents,
+        amount_cents: Math.round(Number(plan.amount_cents)),
         frequency,
         cycles: Number(plan.cycles || 0),
         updated_at: nowUtcForCatalyst(),
       });
+      let updated = await findByRowId(req, "subscriptions", sub.ROWID);
+      try {
+        await recalculateSubscriptionAmount(req, updated);
+        updated = await findByRowId(req, "subscriptions", sub.ROWID);
+      } catch (addonErr) {
+        if (!/subscription_addons/i.test(String(addonErr?.message || addonErr))) throw addonErr;
+      }
       await logActivity(req, {
         actor_type: req.user.role,
         actor_email: req.user.email,
@@ -439,7 +466,7 @@ function createSubscriptionsRouter() {
         entity_rowid: String(sub.ROWID),
         summary: `Changed subscription plan to ${plan.name}`,
       });
-      return res.json({ ok: true, subscription: await findByRowId(req, "subscriptions", sub.ROWID) });
+      return res.json({ ok: true, subscription: updated });
     } catch (err) {
       return res.status(500).json({ ok: false, error: String(err?.message || err) });
     }

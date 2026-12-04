@@ -12,6 +12,10 @@ const {
 const { nowUtcForCatalyst } = require("../utils/dateUtils");
 const { propertyFromBody } = require("../utils/clientProperty");
 const { logActivity } = require("../catalyst/datastore");
+const {
+  listSubscriptionAddons,
+  isActiveAddon,
+} = require("../services/subscriptionAddons");
 
 function createPortalRouter() {
   const router = express.Router();
@@ -99,6 +103,13 @@ function createPortalRouter() {
         50,
         0,
       );
+      let addons = [];
+      try {
+        const all = await listSubscriptionAddons(req, sub.ROWID);
+        addons = all.filter(isActiveAddon);
+      } catch (addonErr) {
+        if (!/subscription_addons/i.test(String(addonErr?.message || addonErr))) throw addonErr;
+      }
       return res.json({
         ok: true,
         subscription: {
@@ -108,6 +119,7 @@ function createPortalRouter() {
           amount_label: formatZAR(sub.amount_cents),
         },
         invoices,
+        addons,
       });
     } catch (err) {
       return res.status(500).json({ ok: false, error: String(err?.message || err) });
