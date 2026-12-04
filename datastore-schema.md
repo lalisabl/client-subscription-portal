@@ -50,6 +50,7 @@ Column names must match exactly (case-sensitive where Catalyst requires it).
 18. `installer_jobs` (after `installers` and `subscriptions`)
 19. `promotions`
 20. `installer_incentives` (after `installers`)
+21. `job_evidence` (after `installer_jobs`)
 
 ---
 
@@ -380,11 +381,21 @@ Staff assign a subscription to an approved installer. The installer sees assigne
 | installer_name | Var Char | 150 | |
 | status | Var Char | 20 · Default `assigned` | `assigned` \| `outstanding` \| `completed` |
 | allocation_date | Date | — | |
+| due_date | Date | — | when the job should be done |
+| location | Text | — | site / service address |
+| outstanding_action | Text | — | what is still left to do |
 | note | Text | — | staff note |
 | installer_note | Text | — | note from the installer |
+| staff_message | Text | — | shown when more information is needed |
+| needs_info | Boolean | Default `false` | staff asked for more info / evidence |
+| completed_at | DateTime | — | set when status becomes completed |
 | created_by | Var Char | 120 | |
 | created_at | DateTime | — | |
 | updated_at | DateTime | — | |
+
+Also add on an existing `installer_jobs` table if you created it earlier:
+
+- `due_date`, `location`, `outstanding_action`, `staff_message`, `needs_info`, `completed_at`
 
 ## 19. `promotions`
 
@@ -424,6 +435,20 @@ Also add on `subscriptions` if missing:
 
 - `referred_by`, `distributor`, `installation_company`, `allocation_date`, `allocation_status`
 - `promotion_rowid`, `promotion_name`
+
+## 21. `job_evidence`
+
+Photos or documents an installer uploads as completion evidence for a job. Files live in the Stratus bucket (`STRATUS_BUCKET`).
+
+| Column | Type | Max / options | Notes |
+|---|---|---|---|
+| job_rowid | Var Char | 40 · Search Index | |
+| file_name | Var Char | 150 | |
+| bucket_name | Var Char | 100 | |
+| object_key | Var Char | 255 | |
+| content_type | Var Char | 80 | |
+| uploaded_by | Var Char | 120 | |
+| created_at | DateTime | — | |
 
 ---
 

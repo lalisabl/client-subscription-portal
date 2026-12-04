@@ -1,6 +1,8 @@
 "use strict";
 
 const express = require("express");
+const path = require("path");
+const multer = require("multer");
 const {
   findByRowId,
   findMany,
@@ -12,13 +14,23 @@ const {
 } = require("../catalyst/datastore");
 const { requireAuth, requireStaff, safeStr } = require("../utils/authUtils");
 const { nowUtcForCatalyst, todayYmdSa } = require("../utils/dateUtils");
+const { putBuffer, getObjectBuffer, safeFileName, bucketName } = require("../services/stratusStorage");
 
 const JOB_STATUSES = ["assigned", "outstanding", "completed"];
+const ALLOWED_EXT = new Set([".pdf", ".png", ".jpg", ".jpeg", ".webp"]);
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024 },
+});
 
 function schemaHint(err) {
   const msg = String(err?.message || err);
-  if (/installer_jobs|referred_by|distributor|installation_company|allocation_/i.test(msg)) {
-    return `${msg}. Add the partner columns and installer_jobs table from datastore-schema.md, then try again.`;
+  if (/installer_jobs|job_evidence|due_date|location|needs_info/i.test(msg)) {
+    return `${msg}. Add the installer_jobs columns and job_evidence table from datastore-schema.md, then try again.`;
+  }
+  if (/bucket|stratus|STRATUS_BUCKET/i.test(msg)) {
+    return `${msg}. In Catalyst, open Stratus and use Create Bucket, then set STRATUS_BUCKET to that bucket name.`;
   }
   return msg;
 }
@@ -27,6 +39,42 @@ async function installerProfile(req) {
   const email = safeStr(req.user?.email).toLowerCase();
   if (!email) return null;
   return findOne(req, "installers", `email='${escapeZcql(email)}' AND status='approved'`);
+}
+
+function clientLocation(client) {
+  if (!client) return "";
+  return (
+    safeStr(client.property_address) ||
+    safeStr(client.billing_address) ||
+    [safeStr(client.site_name), safeStr(client.unit)].filter(Boolean).join(" · ")
+  );
+}
+
+function inDateRange(row, from, to, field) {
+  const value = safeStr(row?.[field] || row?.allocation_date || row?.CREATEDTIME).slice(0, 10);
+  if (!value) return true;
+  if (from && value < from) return false;
+  if (to && value > to) return false;
+  return true;
+}
+
+async function evidenceForJobs(req, jobs) {
+  const out = {};
+  for (const job of jobs) {
+    try {
+      out[String(job.ROWID)] = await findMany(
+        req,
+        "job_evidence",
+        `job_rowid='${escapeZcql(job.ROWID)}'`,
+        "CREATEDTIME DESC",
+        50,
+        0,
+      );
+    } catch {
+      out[String(job.ROWID)] = [];
+    }
+  }
+  return out;
 }
 
 function createJobsRouter() {
@@ -40,7 +88,11 @@ function createJobsRouter() {
         where = `status='${escapeZcql(status)}'`;
       }
       const rows = await findMany(req, "installer_jobs", where, "CREATEDTIME DESC", 200, 0);
-      return res.json({ ok: true, rows });
+      const evidence = await evidenceForJobs(req, rows);
+      return res.json({
+        ok: true,
+        rows: rows.map((row) => ({ ...row, evidence: evidence[String(row.ROWID)] || [] })),
+      });
     } catch (err) {
       return res.status(500).json({ ok: false, error: schemaHint(err) });
     }
@@ -51,7 +103,10 @@ function createJobsRouter() {
       const subscription_rowid = safeStr(req.body?.subscription_rowid);
       const installer_rowid = safeStr(req.body?.installer_rowid);
       const note = safeStr(req.body?.note);
+      const outstanding_action = safeStr(req.body?.outstanding_action);
       const allocation_date = safeStr(req.body?.allocation_date) || todayYmdSa();
+      const due_date = safeStr(req.body?.due_date);
+      let location = safeStr(req.body?.location);
       if (!subscription_rowid || !installer_rowid) {
         return res.status(400).json({ ok: false, error: "Subscription and installer are required" });
       }
@@ -62,6 +117,7 @@ function createJobsRouter() {
         return res.status(400).json({ ok: false, error: "Choose an approved installer" });
       }
       const client = await findByRowId(req, "clients", sub.client_rowid);
+      if (!location) location = clientLocation(client);
       const row = await insertRow(req, "installer_jobs", {
         subscription_rowid,
         client_rowid: String(sub.client_rowid || ""),
@@ -70,8 +126,14 @@ function createJobsRouter() {
         installer_name: safeStr(installer.company_name) || safeStr(installer.contact_name),
         status: "assigned",
         allocation_date,
+        due_date,
+        location,
+        outstanding_action: outstanding_action || "Confirm site visit and complete installation",
         note,
         installer_note: "",
+        staff_message: "",
+        needs_info: false,
+        completed_at: "",
         created_by: safeStr(req.user.email),
         created_at: nowUtcForCatalyst(),
         updated_at: nowUtcForCatalyst(),
@@ -119,8 +181,18 @@ function createJobsRouter() {
         updated_at: nowUtcForCatalyst(),
       };
       if (req.body?.installer_note !== undefined) updates.installer_note = installer_note;
+      if (req.body?.outstanding_action !== undefined) {
+        updates.outstanding_action = safeStr(req.body.outstanding_action);
+      }
       if (req.body?.note !== undefined && (role === "admin" || role === "staff")) {
         updates.note = safeStr(req.body.note);
+      }
+      if (status === "completed") {
+        updates.completed_at = nowUtcForCatalyst();
+        updates.needs_info = false;
+      }
+      if (status === "outstanding" && !safeStr(updates.outstanding_action || row.outstanding_action)) {
+        updates.outstanding_action = "Complete remaining site work";
       }
       await updateRow(req, "installer_jobs", row.ROWID, updates);
       if (row.subscription_rowid) {
@@ -135,6 +207,102 @@ function createJobsRouter() {
     }
   });
 
+  router.post("/api/jobs/:id/needs-info", requireAuth, requireStaff, async (req, res) => {
+    try {
+      const row = await findByRowId(req, "installer_jobs", req.params.id);
+      if (!row) return res.status(404).json({ ok: false, error: "Job not found" });
+      const staff_message = safeStr(req.body?.staff_message);
+      const needs_info = req.body?.needs_info !== false && req.body?.needs_info !== "false";
+      if (needs_info && !staff_message) {
+        return res.status(400).json({ ok: false, error: "Say what information is still needed" });
+      }
+      await updateRow(req, "installer_jobs", row.ROWID, {
+        needs_info,
+        staff_message: needs_info ? staff_message : "",
+        updated_at: nowUtcForCatalyst(),
+      });
+      return res.json({ ok: true, job: await findByRowId(req, "installer_jobs", row.ROWID) });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: schemaHint(err) });
+    }
+  });
+
+  router.post("/api/jobs/:id/evidence", requireAuth, (req, res, next) => {
+    upload.single("file")(req, res, (err) => {
+      if (err) return res.status(400).json({ ok: false, error: "Use a PDF or image under 8 MB" });
+      return next();
+    });
+  }, async (req, res) => {
+    try {
+      const row = await findByRowId(req, "installer_jobs", req.params.id);
+      if (!row) return res.status(404).json({ ok: false, error: "Job not found" });
+      const role = safeStr(req.user.role).toLowerCase();
+      if (role === "installer") {
+        const me = await installerProfile(req);
+        if (!me || String(me.ROWID) !== String(row.installer_rowid)) {
+          return res.status(403).json({ ok: false, error: "Forbidden" });
+        }
+      } else if (role !== "admin" && role !== "staff") {
+        return res.status(403).json({ ok: false, error: "Forbidden" });
+      }
+      const file = req.file;
+      if (!file?.buffer?.length) return res.status(400).json({ ok: false, error: "Choose a file to upload" });
+      const filename = safeFileName(file.originalname);
+      const ext = path.extname(filename).toLowerCase();
+      if (!ALLOWED_EXT.has(ext)) {
+        return res.status(400).json({ ok: false, error: "Upload a PDF, PNG, JPG, or WEBP file" });
+      }
+      const key = `jobs/${row.ROWID}/${Date.now()}-${filename}`;
+      const stored = await putBuffer({
+        key,
+        buffer: file.buffer,
+        contentType: safeStr(file.mimetype) || "application/octet-stream",
+      });
+      const evidence = await insertRow(req, "job_evidence", {
+        job_rowid: String(row.ROWID),
+        file_name: filename,
+        bucket_name: stored.bucket_name,
+        object_key: stored.object_key,
+        content_type: safeStr(file.mimetype) || "application/octet-stream",
+        uploaded_by: safeStr(req.user.email),
+        created_at: nowUtcForCatalyst(),
+      });
+      if (String(row.needs_info) === "true" || row.needs_info === true) {
+        await updateRow(req, "installer_jobs", row.ROWID, {
+          needs_info: false,
+          updated_at: nowUtcForCatalyst(),
+        }).catch(() => {});
+      }
+      return res.status(201).json({ ok: true, evidence });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: schemaHint(err) });
+    }
+  });
+
+  router.get("/api/jobs/evidence/:id/file", requireAuth, async (req, res) => {
+    try {
+      const evidence = await findByRowId(req, "job_evidence", req.params.id);
+      if (!evidence) return res.status(404).json({ ok: false, error: "Evidence not found" });
+      const job = await findByRowId(req, "installer_jobs", evidence.job_rowid);
+      if (!job) return res.status(404).json({ ok: false, error: "Job not found" });
+      const role = safeStr(req.user.role).toLowerCase();
+      if (role === "installer") {
+        const me = await installerProfile(req);
+        if (!me || String(me.ROWID) !== String(job.installer_rowid)) {
+          return res.status(403).json({ ok: false, error: "Forbidden" });
+        }
+      } else if (role !== "admin" && role !== "staff") {
+        return res.status(403).json({ ok: false, error: "Forbidden" });
+      }
+      const data = await getObjectBuffer(safeStr(evidence.bucket_name) || bucketName(), evidence.object_key);
+      res.setHeader("Content-Type", safeStr(evidence.content_type) || "application/octet-stream");
+      res.setHeader("Content-Disposition", `attachment; filename="${safeFileName(evidence.file_name)}"`);
+      return res.send(data);
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: schemaHint(err) });
+    }
+  });
+
   router.get("/api/installer/jobs", requireAuth, async (req, res) => {
     try {
       if (safeStr(req.user.role).toLowerCase() !== "installer") {
@@ -142,15 +310,36 @@ function createJobsRouter() {
       }
       const me = await installerProfile(req);
       if (!me) return res.status(404).json({ ok: false, error: "Installer profile not found" });
-      const rows = await findMany(
+      const status = safeStr(req.query.status).toLowerCase();
+      const from = safeStr(req.query.from);
+      const to = safeStr(req.query.to);
+      const all = await findMany(
         req,
         "installer_jobs",
         `installer_rowid='${escapeZcql(me.ROWID)}'`,
         "CREATEDTIME DESC",
-        200,
+        300,
         0,
       );
-      return res.json({ ok: true, rows });
+      const counts = {
+        assigned: all.filter((r) => r.status === "assigned").length,
+        outstanding: all.filter((r) => r.status === "outstanding").length,
+        completed: all.filter((r) => r.status === "completed").length,
+        needs_info: all.filter((r) => String(r.needs_info) === "true" || r.needs_info === true).length,
+      };
+      let rows = all;
+      if (status && JOB_STATUSES.includes(status)) {
+        rows = rows.filter((row) => safeStr(row.status).toLowerCase() === status);
+      }
+      if (from || to) {
+        const field = status === "completed" ? "completed_at" : "due_date";
+        rows = rows.filter((row) => inDateRange(row, from, to, field));
+      }
+      const evidence = await evidenceForJobs(req, rows);
+      const enriched = rows.map((row) => ({ ...row, evidence: evidence[String(row.ROWID)] || [] }));
+      const installer = { ...me };
+      delete installer.password_hash;
+      return res.json({ ok: true, rows: enriched, counts, installer });
     } catch (err) {
       return res.status(500).json({ ok: false, error: schemaHint(err) });
     }
@@ -159,4 +348,4 @@ function createJobsRouter() {
   return router;
 }
 
-module.exports = { createJobsRouter, JOB_STATUSES };
+module.exports = { createJobsRouter, JOB_STATUSES, installerProfile };

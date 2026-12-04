@@ -1,7 +1,7 @@
 "use strict";
 
 const express = require("express");
-const { findMany, findByRowId, escapeZcql } = require("../catalyst/datastore");
+const { findMany, findByRowId, findOne, escapeZcql } = require("../catalyst/datastore");
 const { requireAuth, isStaff, safeStr } = require("../utils/authUtils");
 const { formatZAR } = require("../services/invoices");
 
@@ -146,14 +146,75 @@ async function clientNotifications(req, clientRowid) {
   return items.slice(0, 25);
 }
 
+async function installerNotifications(req, installerRowid) {
+  const id = escapeZcql(installerRowid);
+  const items = [];
+  const jobs = await findMany(req, "installer_jobs", `installer_rowid='${id}'`, "MODIFIEDTIME DESC", 40, 0);
+
+  for (const job of jobs) {
+    const location = safeStr(job.location) || "Location not set";
+    const due = safeStr(job.due_date) || "no due date";
+    const at = safeStr(job.updated_at || job.CREATEDTIME || job.allocation_date);
+    if (String(job.needs_info) === "true" || job.needs_info === true) {
+      items.push({
+        id: `job-info-${job.ROWID}`,
+        title: `${job.client_name || "Job"} needs more information`,
+        message: safeStr(job.staff_message) || "Manvic asked for an update or evidence",
+        at,
+        tone: "warning",
+        href: "/installer",
+      });
+    }
+    if (safeStr(job.status).toLowerCase() === "assigned") {
+      items.push({
+        id: `job-assigned-${job.ROWID}`,
+        title: "New job assigned",
+        message: `${job.client_name || "Client"} · due ${due} · ${location}`,
+        at: safeStr(job.created_at || job.CREATEDTIME || at),
+        tone: "warning",
+        href: "/installer",
+      });
+    } else if (safeStr(job.status).toLowerCase() === "outstanding") {
+      items.push({
+        id: `job-out-${job.ROWID}`,
+        title: "Outstanding job",
+        message: `${job.client_name || "Client"} · ${safeStr(job.outstanding_action) || "Action needed"} · due ${due}`,
+        at,
+        tone: "warning",
+        href: "/installer",
+      });
+    } else if (safeStr(job.status).toLowerCase() === "completed") {
+      items.push({
+        id: `job-done-${job.ROWID}`,
+        title: "Job completed",
+        message: `${job.client_name || "Client"} · ${safeStr(job.completed_at).slice(0, 10) || "done"}`,
+        at: safeStr(job.completed_at || at),
+        tone: "success",
+        href: "/installer",
+      });
+    }
+  }
+
+  items.sort((a, b) => String(b.at).localeCompare(String(a.at)));
+  return items.slice(0, 25);
+}
+
 function createNotificationsRouter() {
   const router = express.Router();
 
   router.get("/api/notifications", requireAuth, async (req, res) => {
     try {
       let items = [];
+      const role = safeStr(req.user.role).toLowerCase();
       if (isStaff(req.user)) {
         items = await staffNotifications(req);
+      } else if (role === "installer") {
+        const email = safeStr(req.user.email).toLowerCase();
+        const installer = email
+          ? await findOne(req, "installers", `email='${escapeZcql(email)}' AND status='approved'`)
+          : null;
+        if (!installer) return res.json({ ok: true, items: [], unreadHint: 0 });
+        items = await installerNotifications(req, installer.ROWID);
       } else {
         const clientRowid = safeStr(req.user.client_rowid);
         if (!clientRowid) return res.json({ ok: true, items: [], unreadHint: 0 });
