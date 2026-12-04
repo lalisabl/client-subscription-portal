@@ -388,10 +388,17 @@ function createJobsRouter() {
       }
       const file = req.file;
       if (!file?.buffer?.length) return res.status(400).json({ ok: false, error: "Choose a file to upload" });
-      const filename = safeFileName(file.originalname);
-      const ext = path.extname(filename).toLowerCase();
-      if (!ALLOWED_EXT.has(ext)) {
+      const originalName = safeFileName(file.originalname);
+      const originalExt = path.extname(originalName).toLowerCase();
+      if (!ALLOWED_EXT.has(originalExt)) {
         return res.status(400).json({ ok: false, error: "Upload a PDF, PNG, JPG, or WEBP file" });
+      }
+      // Optional rename from the form; keep the original extension if the new name has none / a bad one.
+      let filename = safeFileName(req.body?.display_name || originalName) || originalName;
+      const renamedExt = path.extname(filename).toLowerCase();
+      if (!ALLOWED_EXT.has(renamedExt)) {
+        filename = `${path.basename(filename, path.extname(filename)) || "evidence"}${originalExt}`;
+        filename = safeFileName(filename);
       }
       const key = `jobs/${row.ROWID}/${Date.now()}-${filename}`;
       const stored = await putBuffer(req, {
