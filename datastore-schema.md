@@ -286,10 +286,17 @@ A staff-shared URL that starts a **new subscriber** on one plan. It is not a gen
 | name | Var Char | 120 · Search Index | — | — | label staff see |
 | token | Var Char | 64 · **IsUnique** · Search Index | — | — | public URL segment |
 | plan_rowid | **Foreign Key** | — | **`plans`** | **Null** | plan the new subscriber joins |
+| promotion_rowid | Var Char | 40 | — | — | optional offer stamped onto new subscriptions |
+| promotion_name | Var Char | 150 | — | — | name copied when the link is created |
 | note | Text | — | — | — | optional note shown on the form |
 | active | Boolean | Default `true` | — | — | inactive links return “not available” |
 | created_by | Var Char | 120 | — | — | staff email |
 | created_at | DateTime | — | — | — | |
+
+Also add on existing `subscriber_links` if the table already exists:
+
+- `promotion_rowid` (Var Char 40)
+- `promotion_name` (Var Char 150)
 
 Also add on existing tables (Console → edit table → add column):
 

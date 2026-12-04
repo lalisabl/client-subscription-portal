@@ -21,6 +21,7 @@ const { preparePaystackForNewSubscription } = require("../services/paystackSubsc
 const { sendClientCredentialsEmail } = require("../services/email");
 const { CLIENT_TYPES, propertyFromBody } = require("../utils/clientProperty");
 const { NOTICE_VERSION, noticesPayload } = require("../content/notices");
+const { resolvePromotionFields } = require("./offers");
 
 function portalBase() {
   return safeStr(process.env.PORTAL_BASE_URL || "http://localhost:5173").replace(/\/+$/, "");
@@ -32,8 +33,8 @@ function linkUrl(token) {
 
 function schemaHint(err) {
   const msg = String(err?.message || err);
-  if (/subscriber_links|client_type|subscriber_link_rowid|site_name|property_address|contact_role|consent_records/i.test(msg)) {
-    return `${msg}. Add the subscriber_links table and the client property columns from datastore-schema.md, then try again.`;
+  if (/subscriber_links|client_type|subscriber_link_rowid|site_name|property_address|contact_role|consent_records|promotion_rowid|promotion_name/i.test(msg)) {
+    return `${msg}. Add the subscriber_links table, promotion columns, and client property columns from datastore-schema.md, then try again.`;
   }
   return msg;
 }
@@ -86,12 +87,21 @@ function createSubscriberLinksRouter() {
         return res.status(400).json({ ok: false, error: "Choose an active plan" });
       }
 
+      let promoFields = { promotion_rowid: "", promotion_name: "" };
+      try {
+        promoFields = await resolvePromotionFields(req, req.body?.promotion_rowid);
+      } catch (promoErr) {
+        return res.status(promoErr.status || 400).json({ ok: false, error: String(promoErr.message || promoErr) });
+      }
+
       const token = crypto.randomBytes(12).toString("base64url");
       const row = await insertRow(req, "subscriber_links", {
         name,
         token,
         plan_rowid: String(plan.ROWID),
         note,
+        promotion_rowid: promoFields.promotion_rowid,
+        promotion_name: promoFields.promotion_name,
         active: true,
         created_by: safeStr(req.user.email),
         created_at: nowUtcForCatalyst(),
@@ -142,7 +152,11 @@ function createSubscriberLinksRouter() {
       }
       return res.json({
         ok: true,
-        link: { name: link.name, note: link.note || "" },
+        link: {
+          name: link.name,
+          note: link.note || "",
+          promotion_name: safeStr(link.promotion_name),
+        },
         plan: {
           name: plan.name,
           amount_cents: plan.amount_cents,
@@ -253,6 +267,8 @@ function createSubscriberLinksRouter() {
         cycles: Number(plan.cycles || 0),
         start_date,
         next_run_date: start_date,
+        promotion_rowid: safeStr(link.promotion_rowid),
+        promotion_name: safeStr(link.promotion_name),
         created_by: `link:${link.token}`,
         created_at: nowUtcForCatalyst(),
         updated_at: nowUtcForCatalyst(),

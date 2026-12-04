@@ -23,6 +23,22 @@ function schemaHint(err) {
   return msg;
 }
 
+/** Resolve optional promotion_rowid into fields for subscriptions / subscriber links. */
+async function resolvePromotionFields(req, promotion_rowid) {
+  const id = safeStr(promotion_rowid);
+  if (!id) return { promotion_rowid: "", promotion_name: "" };
+  const promo = await findByRowId(req, "promotions", id);
+  if (!promo || String(promo.active) === "false" || promo.active === false) {
+    const err = new Error("Choose an active promotion");
+    err.status = 400;
+    throw err;
+  }
+  return {
+    promotion_rowid: String(promo.ROWID),
+    promotion_name: safeStr(promo.name),
+  };
+}
+
 function createOffersRouter() {
   const router = express.Router();
 
@@ -218,4 +234,4 @@ function createOffersRouter() {
   return router;
 }
 
-module.exports = { createOffersRouter };
+module.exports = { createOffersRouter, resolvePromotionFields };

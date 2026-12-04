@@ -28,6 +28,7 @@ const {
   syncSubscriptionWithPaystack,
   resolveAndPersistPaystackSubscriptionLink,
 } = require("../services/paystackSubscriptions");
+const { resolvePromotionFields } = require("./offers");
 
 function createSubscriptionsRouter() {
   const router = express.Router();
@@ -132,6 +133,13 @@ function createSubscriptionsRouter() {
       const frequency = Number(req.body?.frequency != null ? req.body.frequency : plan.frequency || 3);
       const cycles = Number(req.body?.cycles != null ? req.body.cycles : plan.cycles || 0);
 
+      let promoFields = { promotion_rowid: "", promotion_name: "" };
+      try {
+        promoFields = await resolvePromotionFields(req, req.body?.promotion_rowid);
+      } catch (promoErr) {
+        return res.status(promoErr.status || 400).json({ ok: false, error: String(promoErr.message || promoErr) });
+      }
+
       const sub = await insertRow(req, "subscriptions", {
         client_rowid,
         plan_rowid,
@@ -142,6 +150,8 @@ function createSubscriptionsRouter() {
         cycles,
         start_date,
         next_run_date: start_date,
+        promotion_rowid: promoFields.promotion_rowid,
+        promotion_name: promoFields.promotion_name,
         created_by: safeStr(req.user.email),
         created_at: nowUtcForCatalyst(),
         updated_at: nowUtcForCatalyst(),
