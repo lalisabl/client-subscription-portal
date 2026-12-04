@@ -303,6 +303,8 @@ Also add on existing `subscriber_links` if the table already exists:
 - `referred_by` (Var Char 150)
 - `installer_rowid` (Var Char 40)
 
+If `installer_rowid` is missing, the API still scopes installer links by `created_by` (login email). Add `installer_rowid` when you can so staff-assigned ownership works the same way.
+
 Also add on existing tables (Console → edit table → add column):
 
 - `clients.client_type` (Var Char 40)

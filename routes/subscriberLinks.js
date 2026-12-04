@@ -39,10 +39,71 @@ function schemaHint(err) {
   return msg;
 }
 
+/** Catalyst often misspells "Unknown" as "Unkown" in ZCQL errors. */
+function isUnknownColumn(err, column) {
+  const msg = String(err?.message || err);
+  const col = String(column || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(
+    `(?:Unk(?:n)?own\\s+Column|Invalid column name)\\s+${col}|\\b${col}\\b.*(?:Unk(?:n)?own|Invalid)`,
+    "i",
+  ).test(msg);
+}
+
 async function approvedInstallerForUser(req) {
   const email = safeStr(req.user?.email).toLowerCase();
   if (!email) return null;
   return findOne(req, "installers", `email='${escapeZcql(email)}' AND status='approved'`);
+}
+
+function installerOwnsLink(installer, row) {
+  if (!installer || !row) return false;
+  if (safeStr(row.installer_rowid) && String(row.installer_rowid) === String(installer.ROWID)) return true;
+  return safeStr(row.created_by).toLowerCase() === safeStr(installer.email).toLowerCase();
+}
+
+/**
+ * List links owned by this installer via created_by (always present).
+ * Do not filter on installer_rowid — that optional column is often missing in Catalyst.
+ */
+async function findInstallerLinks(req, installer) {
+  const email = safeStr(installer.email).toLowerCase();
+  return findMany(
+    req,
+    "subscriber_links",
+    `created_by='${escapeZcql(email)}'`,
+    "CREATEDTIME DESC",
+    100,
+    0,
+  );
+}
+
+/** Insert a link, dropping optional columns that are not in Catalyst yet. */
+async function insertSubscriberLink(req, data) {
+  const payload = { ...data };
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      return await insertRow(req, "subscriber_links", payload);
+    } catch (err) {
+      if (isUnknownColumn(err, "installer_rowid") && "installer_rowid" in payload) {
+        delete payload.installer_rowid;
+        continue;
+      }
+      if (isUnknownColumn(err, "referred_by") && "referred_by" in payload) {
+        delete payload.referred_by;
+        continue;
+      }
+      if (
+        (isUnknownColumn(err, "promotion_rowid") || isUnknownColumn(err, "promotion_name")) &&
+        ("promotion_rowid" in payload || "promotion_name" in payload)
+      ) {
+        delete payload.promotion_rowid;
+        delete payload.promotion_name;
+        continue;
+      }
+      throw err;
+    }
+  }
+  return insertRow(req, "subscriber_links", payload);
 }
 
 function createSubscriberLinksRouter() {
@@ -50,13 +111,14 @@ function createSubscriberLinksRouter() {
 
   router.get("/api/subscriber-links", requireAuth, requireStaffOrInstaller, async (req, res) => {
     try {
-      let where = "";
+      let rows;
       if (isInstaller(req.user)) {
         const installer = await approvedInstallerForUser(req);
         if (!installer) return res.status(403).json({ ok: false, error: "Installer profile not found" });
-        where = `installer_rowid='${escapeZcql(installer.ROWID)}'`;
+        rows = await findInstallerLinks(req, installer);
+      } else {
+        rows = await findMany(req, "subscriber_links", "", "CREATEDTIME DESC", 100, 0);
       }
-      const rows = await findMany(req, "subscriber_links", where, "CREATEDTIME DESC", 100, 0);
       const enriched = [];
       for (const row of rows) {
         const plan = row.plan_rowid ? await findByRowId(req, "plans", row.plan_rowid) : null;
@@ -127,7 +189,7 @@ function createSubscriberLinksRouter() {
       }
 
       const token = crypto.randomBytes(12).toString("base64url");
-      const row = await insertRow(req, "subscriber_links", {
+      const row = await insertSubscriberLink(req, {
         name,
         token,
         plan_rowid: String(plan.ROWID),
@@ -137,7 +199,7 @@ function createSubscriberLinksRouter() {
         promotion_rowid: promoFields.promotion_rowid,
         promotion_name: promoFields.promotion_name,
         active: true,
-        created_by: safeStr(req.user.email),
+        created_by: safeStr(req.user.email).toLowerCase(),
         created_at: nowUtcForCatalyst(),
       });
 
@@ -167,7 +229,7 @@ function createSubscriberLinksRouter() {
       if (!row) return res.status(404).json({ ok: false, error: "Link not found" });
       if (isInstaller(req.user)) {
         const installer = await approvedInstallerForUser(req);
-        if (!installer || String(row.installer_rowid) !== String(installer.ROWID)) {
+        if (!installerOwnsLink(installer, row)) {
           return res.status(403).json({ ok: false, error: "Forbidden" });
         }
       }
