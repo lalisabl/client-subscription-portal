@@ -9,7 +9,7 @@ const {
   escapeZcql,
   logActivity,
 } = require("../catalyst/datastore");
-const { requireAuth, requireStaff, safeStr } = require("../utils/authUtils");
+const { requireAuth, requireStaff, requireStaffOrInstaller, isInstaller, safeStr } = require("../utils/authUtils");
 const { nowUtcForCatalyst, todayYmdSa } = require("../utils/dateUtils");
 const { installerProfile } = require("./jobs");
 
@@ -43,9 +43,16 @@ async function resolvePromotionFields(req, promotion_rowid) {
 function createOffersRouter() {
   const router = express.Router();
 
-  router.get("/api/promotions", requireAuth, requireStaff, async (req, res) => {
+  router.get("/api/promotions", requireAuth, requireStaffOrInstaller, async (req, res) => {
     try {
       const rows = await findMany(req, "promotions", "", "CREATEDTIME DESC", 200, 0);
+      // Installers only need active offers for client invite links.
+      if (isInstaller(req.user)) {
+        const active = (rows || []).filter(
+          (row) => String(row.active) !== "false" && row.active !== false,
+        );
+        return res.json({ ok: true, rows: active });
+      }
       return res.json({ ok: true, rows });
     } catch (err) {
       return res.status(500).json({ ok: false, error: schemaHint(err) });

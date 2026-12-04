@@ -317,12 +317,10 @@ function createSubscriberLinksRouter() {
       }
 
       let promoFields = { promotion_rowid: "", promotion_name: "" };
-      if (isStaff(req.user)) {
-        try {
-          promoFields = await resolvePromotionFields(req, req.body?.promotion_rowid);
-        } catch (promoErr) {
-          return res.status(promoErr.status || 400).json({ ok: false, error: String(promoErr.message || promoErr) });
-        }
+      try {
+        promoFields = await resolvePromotionFields(req, req.body?.promotion_rowid);
+      } catch (promoErr) {
+        return res.status(promoErr.status || 400).json({ ok: false, error: String(promoErr.message || promoErr) });
       }
 
       const token = crypto.randomBytes(12).toString("base64url");
@@ -339,7 +337,7 @@ function createSubscriberLinksRouter() {
       if (note) linkData.note = note;
       if (referred_by) linkData.referred_by = referred_by;
       if (isStaff(req.user) && installer_rowid) linkData.installer_rowid = installer_rowid;
-      if (isStaff(req.user) && promoFields.promotion_rowid) {
+      if (promoFields.promotion_rowid) {
         linkData.promotion_rowid = promoFields.promotion_rowid;
         linkData.promotion_name = promoFields.promotion_name;
       }
@@ -427,14 +425,14 @@ function createSubscriberLinksRouter() {
           updates.referred_by = referred_by;
           if (installer_rowid) updates.installer_rowid = installer_rowid;
         }
-        if (req.body?.promotion_rowid !== undefined) {
-          try {
-            const promoFields = await resolvePromotionFields(req, req.body?.promotion_rowid);
-            updates.promotion_rowid = promoFields.promotion_rowid;
-            updates.promotion_name = promoFields.promotion_name;
-          } catch (promoErr) {
-            return res.status(promoErr.status || 400).json({ ok: false, error: String(promoErr.message || promoErr) });
-          }
+      }
+      if (req.body?.promotion_rowid !== undefined) {
+        try {
+          const promoFields = await resolvePromotionFields(req, req.body?.promotion_rowid);
+          updates.promotion_rowid = promoFields.promotion_rowid;
+          updates.promotion_name = promoFields.promotion_name;
+        } catch (promoErr) {
+          return res.status(promoErr.status || 400).json({ ok: false, error: String(promoErr.message || promoErr) });
         }
       }
 
