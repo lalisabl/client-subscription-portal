@@ -18,6 +18,7 @@ const { createActivityRouter } = require("./routes/activity");
 const { createSettingsRouter } = require("./routes/settings");
 const { createPortalRouter } = require("./routes/portal");
 const { createNotificationsRouter } = require("./routes/notifications");
+const { createSubscriberLinksRouter } = require("./routes/subscriberLinks");
 
 const app = express();
 
@@ -101,6 +102,7 @@ app.use(createActivityRouter());
 app.use(createSettingsRouter());
 app.use(createPortalRouter());
 app.use(createNotificationsRouter());
+app.use(createSubscriberLinksRouter());
 
 app.use((err, req, res, next) => {
   console.error("unhandled_error", err);

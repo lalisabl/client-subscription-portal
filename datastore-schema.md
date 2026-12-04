@@ -42,6 +42,7 @@ Column names must match exactly (case-sensitive where Catalyst requires it).
 10. `activity_log`
 11. `settings`
 12. `notification_logs`
+13. `subscriber_links` (after `plans`)
 
 ---
 
@@ -55,6 +56,8 @@ Column names must match exactly (case-sensitive where Catalyst requires it).
 | phone | Var Char | 40 | |
 | vat_number | Var Char | 40 | |
 | billing_address | Text | — | long address |
+| client_type | Var Char | 40 | `private_home` \| `landlord` \| `body_corporate` \| `apartment_complex` |
+| subscriber_link_rowid | Var Char | 40 | which subscriber link created this client |
 | status | Var Char | 20 · Default `active` | `active` \| `paused` \| `cancelled` |
 | created_at | DateTime | — | |
 
@@ -130,7 +133,8 @@ Or insert manually: hash with `node scripts/hash-password.js 'YourPassword'`, th
 | cycles | Int | Default `0` | — | — | |
 | start_date | Date | — | — | — | |
 | next_run_date | Date | — | — | — | |
-| created_by | Var Char | 120 | — | — | staff email |
+| subscriber_link_rowid | Var Char | 40 | — | — | subscriber link that started this subscription |
+| created_by | Var Char | 120 | — | — | staff email, or `link:<token>` |
 | created_at | DateTime | — | — | — | |
 | updated_at | DateTime | — | — | — | |
 
@@ -251,6 +255,28 @@ Or insert manually: hash with `node scripts/hash-password.js 'YourPassword'`, th
 | related_type | Var Char | 40 | |
 | related_id | Var Char | 50 | soft ref |
 | sent_at | DateTime | — | |
+
+---
+
+## 13. `subscriber_links` _(after plans)_
+
+A staff-shared URL that starts a **new subscriber** on one plan. It is not a generic account sign-up. The same link can be used by more than one new subscriber. Each client and subscription stores `subscriber_link_rowid`.
+
+| Column | Type | Max / options | Parent table | On Delete | Notes |
+|---|---|---|---|---|---|
+| name | Var Char | 120 · Search Index | — | — | label staff see |
+| token | Var Char | 64 · **IsUnique** · Search Index | — | — | public URL segment |
+| plan_rowid | **Foreign Key** | — | **`plans`** | **Null** | plan the new subscriber joins |
+| note | Text | — | — | — | optional note shown on the form |
+| active | Boolean | Default `true` | — | — | inactive links return “not available” |
+| created_by | Var Char | 120 | — | — | staff email |
+| created_at | DateTime | — | — | — | |
+
+Also add on existing tables (Console → edit table → add column):
+
+- `clients.client_type` (Var Char 40)
+- `clients.subscriber_link_rowid` (Var Char 40)
+- `subscriptions.subscriber_link_rowid` (Var Char 40)
 
 ---
 

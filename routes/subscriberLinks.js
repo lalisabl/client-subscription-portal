@@ -1,0 +1,322 @@
+"use strict";
+
+const express = require("express");
+const crypto = require("crypto");
+const bcrypt = require("bcryptjs");
+const {
+  findByRowId,
+  findMany,
+  findOne,
+  insertRow,
+  updateRow,
+  deleteRow,
+  escapeZcql,
+  logActivity,
+} = require("../catalyst/datastore");
+const { requireAuth, requireStaff, safeStr, signToken } = require("../utils/authUtils");
+const { nowUtcForCatalyst, todayYmdSa } = require("../utils/dateUtils");
+const { createInvoiceForSubscription } = require("../services/invoices");
+const { preparePaystackCheckout, shouldUsePaystackSubscriptionCheckout } = require("../services/checkout");
+const { preparePaystackForNewSubscription } = require("../services/paystackSubscriptions");
+const { sendClientCredentialsEmail } = require("../services/email");
+
+const CLIENT_TYPES = ["private_home", "landlord", "body_corporate", "apartment_complex"];
+
+function portalBase() {
+  return safeStr(process.env.PORTAL_BASE_URL || "http://localhost:5173").replace(/\/+$/, "");
+}
+
+function linkUrl(token) {
+  return `${portalBase()}/subscribe/${encodeURIComponent(token)}`;
+}
+
+function schemaHint(err) {
+  const msg = String(err?.message || err);
+  if (/subscriber_links|client_type|subscriber_link_rowid/i.test(msg)) {
+    return `${msg}. Add the subscriber_links table and the client_type / subscriber_link_rowid columns from datastore-schema.md, then try again.`;
+  }
+  return msg;
+}
+
+function createSubscriberLinksRouter() {
+  const router = express.Router();
+
+  router.get("/api/subscriber-links", requireAuth, requireStaff, async (req, res) => {
+    try {
+      const rows = await findMany(req, "subscriber_links", "", "CREATEDTIME DESC", 100, 0);
+      const enriched = [];
+      for (const row of rows) {
+        const plan = row.plan_rowid ? await findByRowId(req, "plans", row.plan_rowid) : null;
+        let uses = null;
+        try {
+          const subs = await findMany(
+            req,
+            "subscriptions",
+            `subscriber_link_rowid='${escapeZcql(row.ROWID)}'`,
+            "CREATEDTIME DESC",
+            300,
+            0,
+          );
+          uses = subs.length;
+        } catch {
+          uses = null;
+        }
+        enriched.push({
+          ...row,
+          plan: plan ? { ROWID: plan.ROWID, name: plan.name, amount_cents: plan.amount_cents, frequency: plan.frequency } : null,
+          url: linkUrl(row.token),
+          uses,
+        });
+      }
+      return res.json({ ok: true, rows: enriched });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: schemaHint(err) });
+    }
+  });
+
+  router.post("/api/subscriber-links", requireAuth, requireStaff, async (req, res) => {
+    try {
+      const name = safeStr(req.body?.name);
+      const plan_rowid = safeStr(req.body?.plan_rowid);
+      const note = safeStr(req.body?.note);
+      if (!name) return res.status(400).json({ ok: false, error: "Name is required" });
+      const plan = plan_rowid ? await findByRowId(req, "plans", plan_rowid) : null;
+      if (!plan) return res.status(400).json({ ok: false, error: "Plan is required" });
+      if (String(plan.active) === "false") {
+        return res.status(400).json({ ok: false, error: "Choose an active plan" });
+      }
+
+      const token = crypto.randomBytes(12).toString("base64url");
+      const row = await insertRow(req, "subscriber_links", {
+        name,
+        token,
+        plan_rowid: String(plan.ROWID),
+        note,
+        active: true,
+        created_by: safeStr(req.user.email),
+        created_at: nowUtcForCatalyst(),
+      });
+
+      await logActivity(req, {
+        actor_type: req.user.role,
+        actor_email: req.user.email,
+        action: "subscriber_link.create",
+        entity_type: "subscriber_link",
+        entity_rowid: String(row.ROWID),
+        summary: `Created subscriber link ${name}`,
+      });
+
+      return res.status(201).json({
+        ok: true,
+        link: { ...row, url: linkUrl(row.token || token) },
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: schemaHint(err) });
+    }
+  });
+
+  router.post("/api/subscriber-links/:id/active", requireAuth, requireStaff, async (req, res) => {
+    try {
+      const row = await findByRowId(req, "subscriber_links", req.params.id);
+      if (!row) return res.status(404).json({ ok: false, error: "Link not found" });
+      const active = !(String(row.active) === "false" || row.active === false);
+      await updateRow(req, "subscriber_links", row.ROWID, { active: !active });
+      const updated = await findByRowId(req, "subscriber_links", row.ROWID);
+      return res.json({ ok: true, link: { ...updated, url: linkUrl(updated.token) } });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: schemaHint(err) });
+    }
+  });
+
+  /** Public: plan and client-type choices for a subscriber link. */
+  router.get("/api/subscribe/:token", async (req, res) => {
+    try {
+      const token = safeStr(req.params.token);
+      const link = await findOne(req, "subscriber_links", `token='${escapeZcql(token)}'`);
+      if (!link || String(link.active) === "false" || link.active === false) {
+        return res.status(404).json({ ok: false, error: "This subscriber link is not available" });
+      }
+      const plan = await findByRowId(req, "plans", link.plan_rowid);
+      if (!plan || String(plan.active) === "false") {
+        return res.status(404).json({ ok: false, error: "This plan is no longer available" });
+      }
+      return res.json({
+        ok: true,
+        link: { name: link.name, note: link.note || "" },
+        plan: {
+          name: plan.name,
+          amount_cents: plan.amount_cents,
+          frequency: plan.frequency,
+          currency: plan.currency || "ZAR",
+        },
+        client_types: CLIENT_TYPES,
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: schemaHint(err) });
+    }
+  });
+
+  /** Public: start a new subscriber from the link. */
+  router.post("/api/subscribe/:token", async (req, res) => {
+    const created = { clientId: "", userId: "", subId: "", invoiceId: "" };
+    try {
+      const token = safeStr(req.params.token);
+      const link = await findOne(req, "subscriber_links", `token='${escapeZcql(token)}'`);
+      if (!link || String(link.active) === "false" || link.active === false) {
+        return res.status(404).json({ ok: false, error: "This subscriber link is not available" });
+      }
+
+      const client_type = safeStr(req.body?.client_type);
+      const name = safeStr(req.body?.name);
+      const contact_person = safeStr(req.body?.contact_person);
+      const email = safeStr(req.body?.email).toLowerCase();
+      const phone = safeStr(req.body?.phone);
+      const billing_address = safeStr(req.body?.billing_address);
+      const password = safeStr(req.body?.password);
+
+      if (!CLIENT_TYPES.includes(client_type)) {
+        return res.status(400).json({ ok: false, error: "Choose the type of client you are" });
+      }
+      if (!name || !email || !email.includes("@")) {
+        return res.status(400).json({ ok: false, error: "Name and a valid email are required" });
+      }
+      if (password.length < 8) {
+        return res.status(400).json({ ok: false, error: "Password must be at least 8 characters" });
+      }
+
+      const existing = await findOne(req, "users", `email='${escapeZcql(email)}'`);
+      if (existing) {
+        return res.status(409).json({
+          ok: false,
+          error: "An account with this email already exists. Sign in, or use a different email.",
+        });
+      }
+
+      let plan = await findByRowId(req, "plans", link.plan_rowid);
+      if (!plan || String(plan.active) === "false") {
+        return res.status(404).json({ ok: false, error: "This plan is no longer available" });
+      }
+
+      const client = await insertRow(req, "clients", {
+        name,
+        contact_person: contact_person || name,
+        email,
+        phone,
+        vat_number: "",
+        billing_address,
+        client_type,
+        subscriber_link_rowid: String(link.ROWID),
+        status: "active",
+        created_at: nowUtcForCatalyst(),
+      });
+      created.clientId = String(client.ROWID);
+
+      try {
+        const ready = await preparePaystackForNewSubscription(req, { client, plan });
+        plan = ready.plan;
+      } catch (psErr) {
+        throw new Error(`Cannot start this subscription: ${psErr?.message || psErr}`);
+      }
+
+      const password_hash = await bcrypt.hash(password, 10);
+      const user = await insertRow(req, "users", {
+        email,
+        name: contact_person || name,
+        role: "client",
+        password_hash,
+        client_rowid: String(client.ROWID),
+        status: "active",
+        created_at: nowUtcForCatalyst(),
+      });
+      created.userId = String(user.ROWID);
+
+      const start_date = todayYmdSa();
+      const sub = await insertRow(req, "subscriptions", {
+        client_rowid: String(client.ROWID),
+        plan_rowid: String(plan.ROWID),
+        subscriber_link_rowid: String(link.ROWID),
+        status: "pending",
+        paystack_authorization_code: "",
+        amount_cents: Math.round(Number(plan.amount_cents) || 0),
+        frequency: Number(plan.frequency || 3),
+        cycles: Number(plan.cycles || 0),
+        start_date,
+        next_run_date: start_date,
+        created_by: `link:${link.token}`,
+        created_at: nowUtcForCatalyst(),
+        updated_at: nowUtcForCatalyst(),
+      });
+      created.subId = String(sub.ROWID);
+
+      const invoice = await createInvoiceForSubscription(req, {
+        subscription: { ...sub, ROWID: sub.ROWID },
+        client,
+        plan,
+        status: "sent",
+      });
+      created.invoiceId = String(invoice.ROWID);
+
+      await preparePaystackCheckout(req, {
+        client,
+        plan,
+        sub: { ...sub, ROWID: sub.ROWID },
+        usePaystackSubscription: shouldUsePaystackSubscriptionCheckout(sub),
+      });
+
+      const tokenJwt = signToken(
+        {
+          id: user.ROWID,
+          email,
+          name: contact_person || name,
+          role: "client",
+          client_rowid: String(client.ROWID),
+        },
+        true,
+      );
+
+      const loginUrl = `${portalBase()}/login`;
+      sendClientCredentialsEmail({
+        to: email,
+        name: contact_person || name,
+        email,
+        password,
+        loginUrl,
+        req,
+      }).catch((mailErr) => console.error("subscriber_link_email_failed", mailErr));
+
+      await logActivity(req, {
+        actor_type: "client",
+        actor_email: email,
+        action: "subscriber_link.redeem",
+        entity_type: "subscription",
+        entity_rowid: String(sub.ROWID),
+        summary: `New subscriber ${name} via ${link.name}`,
+      });
+
+      return res.status(201).json({
+        ok: true,
+        token: tokenJwt,
+        user: {
+          id: user.ROWID,
+          email,
+          name: contact_person || name,
+          role: "client",
+          client_rowid: String(client.ROWID),
+          status: "active",
+        },
+        subscription: { ROWID: sub.ROWID },
+      });
+    } catch (err) {
+      if (created.invoiceId) await deleteRow(req, "invoices", created.invoiceId).catch(() => {});
+      if (created.subId) await deleteRow(req, "subscriptions", created.subId).catch(() => {});
+      if (created.userId) await deleteRow(req, "users", created.userId).catch(() => {});
+      if (created.clientId) await deleteRow(req, "clients", created.clientId).catch(() => {});
+      const status = /cannot start|paystack/i.test(String(err?.message || err)) ? 502 : 500;
+      return res.status(status).json({ ok: false, error: schemaHint(err) });
+    }
+  });
+
+  return router;
+}
+
+module.exports = { createSubscriberLinksRouter, CLIENT_TYPES };
