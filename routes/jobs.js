@@ -35,83 +35,97 @@ function schemaHint(err) {
   return msg;
 }
 
+/** Drop these first when Catalyst returns INVALID_INPUT / unknown column. */
 const OPTIONAL_JOB_COLUMNS = [
-  "outstanding_action",
-  "due_date",
-  "location",
-  "needs_info",
   "completed_at",
+  "due_date",
+  "needs_info",
+  "outstanding_action",
+  "location",
+  "installer_note",
+  "note",
   "staff_message",
+  "installer_rowid",
+  "installer_name",
+  "created_at",
+  "updated_at",
 ];
 
 function isUnknownJobColumn(err, column) {
   const msg = String(err?.message || err);
   const col = String(column || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(
-    `(?:Unk(?:n)?own\\s+Column|Invalid column name)\\s+${col}|\\b${col}\\b`,
-    "i",
-  ).test(msg) && /Unk(?:n)?own|Invalid column|INVALID_INPUT/i.test(msg);
+  return (
+    new RegExp(`(?:Unk(?:n)?own\\s+Column|Invalid column name)\\s+${col}`, "i").test(msg) ||
+    (new RegExp(`\\b${col}\\b`, "i").test(msg) && /Unk(?:n)?own|Invalid column|INVALID_INPUT|Invalid input value/i.test(msg))
+  );
+}
+
+/**
+ * Catalyst rejects empty strings on Date / DateTime / some Var Char columns with
+ * "Invalid input value for column name" (no column named). Omit blanks entirely.
+ */
+function compactJobPayload(data) {
+  const out = {};
+  for (const [key, value] of Object.entries(data || {})) {
+    if (value === undefined || value === null) continue;
+    if (typeof value === "string" && value.trim() === "") continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+function isInvalidJobInput(err) {
+  return /INVALID_INPUT|Invalid input value|Invalid column name|Unk(?:n)?own\s+Column/i.test(
+    String(err?.message || err),
+  );
+}
+
+async function retryDropOptionalJobColumn(err, payload, label) {
+  const msg = String(err?.message || err);
+  console.error(label, msg, "| keys:", Object.keys(payload));
+  let dropped = null;
+  for (const col of OPTIONAL_JOB_COLUMNS) {
+    if (col in payload && isUnknownJobColumn(err, col)) {
+      dropped = col;
+      break;
+    }
+  }
+  if (!dropped && isInvalidJobInput(err)) {
+    for (const col of OPTIONAL_JOB_COLUMNS) {
+      if (col in payload) {
+        dropped = col;
+        break;
+      }
+    }
+  }
+  if (!dropped) return false;
+  console.error(label, "dropping column", dropped);
+  delete payload[dropped];
+  return true;
 }
 
 /** Update installer_jobs, dropping optional columns Catalyst rejects. */
 async function updateJobRow(req, rowId, data) {
-  const payload = { ...data };
-  if (payload.completed_at === "") delete payload.completed_at;
-  for (let attempt = 0; attempt < 8; attempt += 1) {
+  const payload = compactJobPayload(data);
+  for (let attempt = 0; attempt < 12; attempt += 1) {
     try {
       await updateRow(req, "installer_jobs", rowId, payload);
       return;
     } catch (err) {
-      let dropped = null;
-      for (const col of OPTIONAL_JOB_COLUMNS) {
-        if (col in payload && isUnknownJobColumn(err, col)) {
-          dropped = col;
-          break;
-        }
-      }
-      if (!dropped && /INVALID_INPUT|Invalid column name/i.test(String(err?.message || err))) {
-        for (const col of OPTIONAL_JOB_COLUMNS) {
-          if (col in payload) {
-            dropped = col;
-            break;
-          }
-        }
-      }
-      if (!dropped) throw err;
-      delete payload[dropped];
+      if (!(await retryDropOptionalJobColumn(err, payload, "job_update_failed"))) throw err;
     }
   }
   await updateRow(req, "installer_jobs", rowId, payload);
 }
 
-/** Insert installer_jobs, dropping optional columns Catalyst rejects. */
+/** Insert installer_jobs, omitting blanks and optional columns Catalyst rejects. */
 async function insertJobRow(req, data) {
-  const payload = { ...data };
-  if (payload.completed_at === "") delete payload.completed_at;
-  for (const key of Object.keys(payload)) {
-    if (payload[key] === "" && OPTIONAL_JOB_COLUMNS.includes(key)) delete payload[key];
-  }
-  for (let attempt = 0; attempt < 8; attempt += 1) {
+  const payload = compactJobPayload(data);
+  for (let attempt = 0; attempt < 12; attempt += 1) {
     try {
       return await insertRow(req, "installer_jobs", payload);
     } catch (err) {
-      let dropped = null;
-      for (const col of OPTIONAL_JOB_COLUMNS) {
-        if (col in payload && isUnknownJobColumn(err, col)) {
-          dropped = col;
-          break;
-        }
-      }
-      if (!dropped && /INVALID_INPUT|Invalid column name/i.test(String(err?.message || err))) {
-        for (const col of OPTIONAL_JOB_COLUMNS) {
-          if (col in payload) {
-            dropped = col;
-            break;
-          }
-        }
-      }
-      if (!dropped) throw err;
-      delete payload[dropped];
+      if (!(await retryDropOptionalJobColumn(err, payload, "job_insert_failed"))) throw err;
     }
   }
   return insertRow(req, "installer_jobs", payload);
@@ -206,22 +220,27 @@ function createJobsRouter() {
       const client = await findByRowId(req, "clients", sub.client_rowid);
       if (!location) location = clientLocation(client);
       const status = installer ? "assigned" : "unassigned";
+      const clientRowId = safeStr(sub.client_rowid);
+      if (!clientRowId) {
+        return res.status(400).json({ ok: false, error: "Subscription has no client linked" });
+      }
+      // Omit empty strings / false defaults — Catalyst Date/DateTime reject "".
       const row = await insertJobRow(req, {
         subscription_rowid,
-        client_rowid: String(sub.client_rowid || ""),
-        client_name: safeStr(client?.name),
-        installer_rowid: installer ? String(installer.ROWID) : "",
-        installer_name: installer
-          ? safeStr(installer.company_name) || safeStr(installer.contact_name)
-          : "",
+        client_rowid: clientRowId,
+        client_name: safeStr(client?.name) || "Client",
+        ...(installer
+          ? {
+              installer_rowid: String(installer.ROWID),
+              installer_name: safeStr(installer.company_name) || safeStr(installer.contact_name),
+            }
+          : {}),
         status,
         allocation_date,
-        due_date,
-        location,
+        ...(due_date ? { due_date } : {}),
+        ...(location ? { location } : {}),
         outstanding_action: outstanding_action || "Confirm site visit and complete installation",
-        note,
-        installer_note: "",
-        needs_info: false,
+        ...(note ? { note } : {}),
         created_by: safeStr(req.user.email),
         created_at: nowUtcForCatalyst(),
         updated_at: nowUtcForCatalyst(),
