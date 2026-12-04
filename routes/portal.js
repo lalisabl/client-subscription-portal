@@ -10,6 +10,7 @@ const {
   resolveAndPersistPaystackSubscriptionLink,
 } = require("../services/paystackSubscriptions");
 const { nowUtcForCatalyst } = require("../utils/dateUtils");
+const { propertyFromBody } = require("../utils/clientProperty");
 const { logActivity } = require("../catalyst/datastore");
 
 function createPortalRouter() {
@@ -48,6 +49,14 @@ function createPortalRouter() {
       ["name", "contact_person", "phone", "billing_address"].forEach((key) => {
         if (body[key] !== undefined) updates[key] = safeStr(body[key]);
       });
+      if (client.client_type) {
+        const property = propertyFromBody(
+          { ...body, client_type: client.client_type },
+          { required: true },
+        );
+        if (property.error) return res.status(400).json({ ok: false, error: property.error });
+        Object.assign(updates, property.columns);
+      }
       if (!updates.name && body.name !== undefined) {
         return res.status(400).json({ ok: false, error: "Name is required" });
       }
@@ -64,7 +73,11 @@ function createPortalRouter() {
       }
       return res.json({ ok: true, client: await findByRowId(req, "clients", id) });
     } catch (err) {
-      return res.status(500).json({ ok: false, error: String(err?.message || err) });
+      const msg = String(err?.message || err);
+      const error = /site_name|property_address|contact_role|client_type/i.test(msg)
+        ? `${msg}. Add site_name, property_address, unit, and contact_role on the clients table from datastore-schema.md, then try again.`
+        : msg;
+      return res.status(500).json({ ok: false, error });
     }
   });
 

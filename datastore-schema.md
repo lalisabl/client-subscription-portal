@@ -59,6 +59,10 @@ Column names must match exactly (case-sensitive where Catalyst requires it).
 | vat_number | Var Char | 40 | |
 | billing_address | Text | — | long address |
 | client_type | Var Char | 40 | `private_home` \| `landlord` \| `body_corporate` \| `apartment_complex` |
+| site_name | Var Char | 150 | landlord, body corporate, or apartment complex |
+| property_address | Text | — | full site address for those three types |
+| unit | Var Char | 40 | unit or stand, when there is one |
+| contact_role | Var Char | 80 | contact’s role at the site (owner, trustee, managing agent) |
 | subscriber_link_rowid | Var Char | 40 | which subscriber link created this client |
 | status | Var Char | 20 · Default `active` | `active` \| `paused` \| `cancelled` |
 | created_at | DateTime | — | |
@@ -277,6 +281,10 @@ A staff-shared URL that starts a **new subscriber** on one plan. It is not a gen
 Also add on existing tables (Console → edit table → add column):
 
 - `clients.client_type` (Var Char 40)
+- `clients.site_name` (Var Char 150)
+- `clients.property_address` (Text)
+- `clients.unit` (Var Char 40)
+- `clients.contact_role` (Var Char 80)
 - `clients.subscriber_link_rowid` (Var Char 40)
 - `subscriptions.subscriber_link_rowid` (Var Char 40)
 

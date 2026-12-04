@@ -16,6 +16,15 @@ const {
 const { requireAuth, requireStaff, safeStr } = require("../utils/authUtils");
 const { nowUtcForCatalyst } = require("../utils/dateUtils");
 const { sendClientCredentialsEmail } = require("../services/email");
+const { propertyFromBody } = require("../utils/clientProperty");
+
+function propertySchemaHint(err) {
+  const msg = String(err?.message || err);
+  if (/site_name|property_address|contact_role|client_type/i.test(msg)) {
+    return `${msg}. Add site_name, property_address, unit, and contact_role on the clients table from datastore-schema.md, then try again.`;
+  }
+  return msg;
+}
 const { parseListPagination, listMeta } = require("../utils/pagination");
 
 function createClientsRouter() {
@@ -88,6 +97,8 @@ function createClientsRouter() {
       if (wantLogin && !email) {
         return res.status(400).json({ ok: false, error: "Email is required to create a portal login" });
       }
+      const property = propertyFromBody(body, { required: !!safeStr(body.client_type) });
+      if (property.error) return res.status(400).json({ ok: false, error: property.error });
 
       const row = await insertRow(req, "clients", {
         name,
@@ -96,6 +107,7 @@ function createClientsRouter() {
         phone: safeStr(body.phone),
         vat_number: safeStr(body.vat_number),
         billing_address: safeStr(body.billing_address),
+        ...property.columns,
         status: safeStr(body.status) || "active",
         created_at: nowUtcForCatalyst(),
       });
@@ -159,7 +171,7 @@ function createClientsRouter() {
 
       return res.status(201).json({ ok: true, client: row, credentials, loginStatus });
     } catch (err) {
-      return res.status(500).json({ ok: false, error: String(err?.message || err) });
+      return res.status(500).json({ ok: false, error: propertySchemaHint(err) });
     }
   });
 
@@ -328,6 +340,21 @@ function createClientsRouter() {
       ["name", "contact_person", "phone", "vat_number", "billing_address", "status"].forEach((k) => {
         if (body[k] !== undefined) updates[k] = safeStr(body[k]);
       });
+      if (body.client_type !== undefined) {
+        if (!safeStr(body.client_type)) {
+          Object.assign(updates, {
+            client_type: "",
+            site_name: "",
+            property_address: "",
+            unit: "",
+            contact_role: "",
+          });
+        } else {
+          const property = propertyFromBody(body, { required: true });
+          if (property.error) return res.status(400).json({ ok: false, error: property.error });
+          Object.assign(updates, property.columns);
+        }
+      }
       if (body.email !== undefined) updates.email = safeStr(body.email).toLowerCase();
       await updateRow(req, "clients", req.params.id, updates);
       const client = await findByRowId(req, "clients", req.params.id);
@@ -341,7 +368,7 @@ function createClientsRouter() {
       });
       return res.json({ ok: true, client });
     } catch (err) {
-      return res.status(500).json({ ok: false, error: String(err?.message || err) });
+      return res.status(500).json({ ok: false, error: propertySchemaHint(err) });
     }
   });
 

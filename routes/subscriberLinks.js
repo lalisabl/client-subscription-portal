@@ -19,8 +19,7 @@ const { createInvoiceForSubscription } = require("../services/invoices");
 const { preparePaystackCheckout, shouldUsePaystackSubscriptionCheckout } = require("../services/checkout");
 const { preparePaystackForNewSubscription } = require("../services/paystackSubscriptions");
 const { sendClientCredentialsEmail } = require("../services/email");
-
-const CLIENT_TYPES = ["private_home", "landlord", "body_corporate", "apartment_complex"];
+const { CLIENT_TYPES, propertyFromBody } = require("../utils/clientProperty");
 
 function portalBase() {
   return safeStr(process.env.PORTAL_BASE_URL || "http://localhost:5173").replace(/\/+$/, "");
@@ -32,8 +31,8 @@ function linkUrl(token) {
 
 function schemaHint(err) {
   const msg = String(err?.message || err);
-  if (/subscriber_links|client_type|subscriber_link_rowid/i.test(msg)) {
-    return `${msg}. Add the subscriber_links table and the client_type / subscriber_link_rowid columns from datastore-schema.md, then try again.`;
+  if (/subscriber_links|client_type|subscriber_link_rowid|site_name|property_address|contact_role/i.test(msg)) {
+    return `${msg}. Add the subscriber_links table and the client property columns from datastore-schema.md, then try again.`;
   }
   return msg;
 }
@@ -166,16 +165,14 @@ function createSubscriberLinksRouter() {
         return res.status(404).json({ ok: false, error: "This subscriber link is not available" });
       }
 
-      const client_type = safeStr(req.body?.client_type);
       const name = safeStr(req.body?.name);
       const contact_person = safeStr(req.body?.contact_person);
       const email = safeStr(req.body?.email).toLowerCase();
       const phone = safeStr(req.body?.phone);
-      const billing_address = safeStr(req.body?.billing_address);
       const password = safeStr(req.body?.password);
-
-      if (!CLIENT_TYPES.includes(client_type)) {
-        return res.status(400).json({ ok: false, error: "Choose the type of client you are" });
+      const property = propertyFromBody(req.body, { required: true });
+      if (property.error) {
+        return res.status(400).json({ ok: false, error: property.error });
       }
       if (!name || !email || !email.includes("@")) {
         return res.status(400).json({ ok: false, error: "Name and a valid email are required" });
@@ -203,8 +200,7 @@ function createSubscriberLinksRouter() {
         email,
         phone,
         vat_number: "",
-        billing_address,
-        client_type,
+        ...property.columns,
         subscriber_link_rowid: String(link.ROWID),
         status: "active",
         created_at: nowUtcForCatalyst(),
