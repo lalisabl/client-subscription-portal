@@ -11,6 +11,7 @@ const {
 } = require("../catalyst/datastore");
 const { requireAuth, requireStaff, safeStr } = require("../utils/authUtils");
 const { nowUtcForCatalyst, todayYmdSa } = require("../utils/dateUtils");
+const { installerProfile } = require("./jobs");
 
 const PROMO_TYPES = ["free_period", "temp_price"];
 const INCENTIVE_STATUSES = ["pending", "approved", "rejected"];
@@ -153,6 +154,41 @@ function createOffersRouter() {
       }
       const rows = await findMany(req, "installer_incentives", where, "CREATEDTIME DESC", 200, 0);
       return res.json({ ok: true, rows });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: schemaHint(err) });
+    }
+  });
+
+  /** Installer: list incentives created for the logged-in installer profile. */
+  router.get("/api/installer/incentives", requireAuth, async (req, res) => {
+    try {
+      if (safeStr(req.user.role).toLowerCase() !== "installer") {
+        return res.status(403).json({ ok: false, error: "Forbidden" });
+      }
+      const me = await installerProfile(req);
+      if (!me) return res.status(404).json({ ok: false, error: "Installer profile not found" });
+      const status = safeStr(req.query.status).toLowerCase();
+      let where = `installer_rowid='${escapeZcql(me.ROWID)}'`;
+      if (status && INCENTIVE_STATUSES.includes(status)) {
+        where += ` AND status='${escapeZcql(status)}'`;
+      }
+      const rows = await findMany(req, "installer_incentives", where, "CREATEDTIME DESC", 200, 0);
+      const all = status
+        ? await findMany(
+            req,
+            "installer_incentives",
+            `installer_rowid='${escapeZcql(me.ROWID)}'`,
+            "CREATEDTIME DESC",
+            200,
+            0,
+          )
+        : rows;
+      const counts = {
+        pending: all.filter((r) => safeStr(r.status).toLowerCase() === "pending").length,
+        approved: all.filter((r) => safeStr(r.status).toLowerCase() === "approved").length,
+        rejected: all.filter((r) => safeStr(r.status).toLowerCase() === "rejected").length,
+      };
+      return res.json({ ok: true, rows, counts });
     } catch (err) {
       return res.status(500).json({ ok: false, error: schemaHint(err) });
     }
