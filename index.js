@@ -36,6 +36,7 @@ const { createPortalRouter } = require("./routes/portal");
 const { createNotificationsRouter } = require("./routes/notifications");
 const { createSubscriberLinksRouter } = require("./routes/subscriberLinks");
 const { createInstallerLinksRouter } = require("./routes/installerLinks");
+const { createDocumentsRouter } = require("./routes/documents");
 
 const app = express();
 
@@ -121,6 +122,7 @@ app.use(createPortalRouter());
 app.use(createNotificationsRouter());
 app.use(createSubscriberLinksRouter());
 app.use(createInstallerLinksRouter());
+app.use(createDocumentsRouter());
 
 app.use((err, req, res, next) => {
   console.error("unhandled_error", err);

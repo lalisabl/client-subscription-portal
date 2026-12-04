@@ -14,10 +14,12 @@
     "deploy": "catalyst deploy && npm run deploy:strip"
   },
   "dependencies": {
+    "@zcatalyst/stratus": "^1.1.0",
     "bcryptjs": "^2.4.3",
     "dotenv": "^17.4.2",
     "express": "^4.18.2",
     "jsonwebtoken": "^9.0.2",
+    "multer": "^2.5.0",
     "nodemailer": "^6.10.1",
     "pdfkit": "^0.15.2",
     "zcatalyst-sdk-node": "^2.2.0"

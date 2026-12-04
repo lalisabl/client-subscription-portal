@@ -75,12 +75,29 @@ function createClientsRouter() {
       if (!portalUser) {
         portalUser = await findOne(req, "users", `client_rowid='${escapeZcql(req.params.id)}'`);
       }
+      let consent = null;
+      try {
+        const consentRows = await findMany(
+          req,
+          "consent_records",
+          `client_rowid='${escapeZcql(req.params.id)}'`,
+          "CREATEDTIME DESC",
+          1,
+          0,
+        );
+        consent = consentRows[0] || null;
+      } catch (consentErr) {
+        console.error("consent_lookup_failed", String(consentErr?.message || consentErr));
+      }
       return res.json({
         ok: true,
         client: row,
         subscriptions,
         hasPortalLogin: !!portalUser,
         portalEmail: portalUser?.email || null,
+        consent: consent
+          ? { notice_version: consent.notice_version, accepted_at: consent.accepted_at }
+          : null,
       });
     } catch (err) {
       return res.status(500).json({ ok: false, error: String(err?.message || err) });

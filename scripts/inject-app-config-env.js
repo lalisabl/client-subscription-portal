@@ -32,6 +32,7 @@ const INJECT_WHEN_SET = [
   "SMTP_FROM_NAME",
   "SMTP_SECURE",
   "SMTP_TIMEOUT_MS",
+  "STRATUS_BUCKET",
 ];
 
 function main() {

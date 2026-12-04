@@ -20,6 +20,7 @@ const { preparePaystackCheckout, shouldUsePaystackSubscriptionCheckout } = requi
 const { preparePaystackForNewSubscription } = require("../services/paystackSubscriptions");
 const { sendClientCredentialsEmail } = require("../services/email");
 const { CLIENT_TYPES, propertyFromBody } = require("../utils/clientProperty");
+const { NOTICE_VERSION, noticesPayload } = require("../content/notices");
 
 function portalBase() {
   return safeStr(process.env.PORTAL_BASE_URL || "http://localhost:5173").replace(/\/+$/, "");
@@ -31,7 +32,7 @@ function linkUrl(token) {
 
 function schemaHint(err) {
   const msg = String(err?.message || err);
-  if (/subscriber_links|client_type|subscriber_link_rowid|site_name|property_address|contact_role/i.test(msg)) {
+  if (/subscriber_links|client_type|subscriber_link_rowid|site_name|property_address|contact_role|consent_records/i.test(msg)) {
     return `${msg}. Add the subscriber_links table and the client property columns from datastore-schema.md, then try again.`;
   }
   return msg;
@@ -149,6 +150,7 @@ function createSubscriberLinksRouter() {
           currency: plan.currency || "ZAR",
         },
         client_types: CLIENT_TYPES,
+        notices: noticesPayload(),
       });
     } catch (err) {
       return res.status(500).json({ ok: false, error: schemaHint(err) });
@@ -157,7 +159,7 @@ function createSubscriberLinksRouter() {
 
   /** Public: start a new subscriber from the link. */
   router.post("/api/subscribe/:token", async (req, res) => {
-    const created = { clientId: "", userId: "", subId: "", invoiceId: "" };
+    const created = { clientId: "", userId: "", subId: "", invoiceId: "", consentId: "" };
     try {
       const token = safeStr(req.params.token);
       const link = await findOne(req, "subscriber_links", `token='${escapeZcql(token)}'`);
@@ -179,6 +181,10 @@ function createSubscriberLinksRouter() {
       }
       if (password.length < 8) {
         return res.status(400).json({ ok: false, error: "Password must be at least 8 characters" });
+      }
+      const accepted = req.body?.accept_notices === true || req.body?.accept_notices === "true";
+      if (!accepted) {
+        return res.status(400).json({ ok: false, error: "Accept the terms and the POPIA notice to continue" });
       }
 
       const existing = await findOne(req, "users", `email='${escapeZcql(email)}'`);
@@ -225,6 +231,15 @@ function createSubscriberLinksRouter() {
         created_at: nowUtcForCatalyst(),
       });
       created.userId = String(user.ROWID);
+
+      const consent = await insertRow(req, "consent_records", {
+        client_rowid: String(client.ROWID),
+        user_rowid: String(user.ROWID),
+        notice_version: NOTICE_VERSION,
+        accepted_at: nowUtcForCatalyst(),
+        subscriber_link_rowid: String(link.ROWID),
+      });
+      created.consentId = String(consent.ROWID);
 
       const start_date = todayYmdSa();
       const sub = await insertRow(req, "subscriptions", {
@@ -303,6 +318,7 @@ function createSubscriberLinksRouter() {
         subscription: { ROWID: sub.ROWID },
       });
     } catch (err) {
+      if (created.consentId) await deleteRow(req, "consent_records", created.consentId).catch(() => {});
       if (created.invoiceId) await deleteRow(req, "invoices", created.invoiceId).catch(() => {});
       if (created.subId) await deleteRow(req, "subscriptions", created.subId).catch(() => {});
       if (created.userId) await deleteRow(req, "users", created.userId).catch(() => {});

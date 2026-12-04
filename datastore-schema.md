@@ -45,6 +45,8 @@ Column names must match exactly (case-sensitive where Catalyst requires it).
 13. `subscriber_links` (after `plans`)
 14. `installer_links`
 15. `installers`
+16. `consent_records` (after `clients` and `users`)
+17. `client_documents` (after `clients`)
 
 ---
 
@@ -162,7 +164,7 @@ Or insert manually: hash with `node scripts/hash-password.js 'YourPassword'`, th
 | vat_cents | BigInt | — | — | — | |
 | total_cents | BigInt | — | — | — | |
 | currency | Var Char | 10 · Default `ZAR` | — | — | |
-| pdf_file_id | Var Char | 80 | — | — | optional File Store id |
+| pdf_file_id | Var Char | 80 | — | — | optional stored file id |
 | payfast_payment_id | Var Char | 80 | — | — | `pf_payment_id` |
 | m_payment_id | Var Char | 80 · Search Index | — | — | merchant reference for PayFast |
 | paid_at | DateTime | — | — | — | |
@@ -320,6 +322,40 @@ Application created from an installer link. A portal login (`users.role = instal
 | user_rowid | Var Char | 40 | set on approval |
 | status | Var Char | 20 · Default `pending` | `pending` \| `approved` \| `rejected` |
 | created_at | DateTime | — | |
+
+---
+
+## 16. `consent_records`
+
+Stored when someone accepts the terms and the POPIA notice on a subscriber link. One row per acceptance: version, date, and the account.
+
+| Column | Type | Max / options | Notes |
+|---|---|---|---|
+| client_rowid | Var Char | 40 | the subscriber account |
+| user_rowid | Var Char | 40 | the portal login |
+| notice_version | Var Char | 40 | version of the terms and POPIA notice |
+| accepted_at | DateTime | — | when they accepted |
+| subscriber_link_rowid | Var Char | 40 | the link they used |
+
+## 17. `client_documents`
+
+Files the subscriber uploads. Staff set the status. The file itself is an object in a Catalyst Stratus bucket. Create the bucket in the console (Create Bucket), then set `STRATUS_BUCKET` to that bucket name.
+
+| Column | Type | Max / options | Notes |
+|---|---|---|---|
+| client_rowid | Var Char | 40 · Search Index | owner; a client only sees their own rows |
+| client_name | Var Char | 150 | name at upload time |
+| title | Var Char | 150 | label the subscriber gives the file |
+| file_name | Var Char | 150 | original file name |
+| bucket_name | Var Char | 100 | Stratus bucket the object was stored in |
+| object_key | Var Char | 255 | path of the object inside the bucket |
+| content_type | Var Char | 80 | |
+| status | Var Char | 20 · Default `pending` | `pending` \| `received` \| `approved` \| `resubmit` |
+| note | Text | — | staff note, required when status is `resubmit` |
+| uploaded_by | Var Char | 120 | login email |
+| reviewed_by | Var Char | 120 | staff email |
+| created_at | DateTime | — | |
+| reviewed_at | DateTime | — | |
 
 ---
 
