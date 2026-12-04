@@ -162,7 +162,7 @@ async function installerNotifications(req, installerRowid) {
         message: safeStr(job.staff_message) || "Manvic asked for an update or evidence",
         at,
         tone: "warning",
-        href: "/installer",
+        href: "/installer/outstanding",
       });
     }
     if (safeStr(job.status).toLowerCase() === "assigned") {
@@ -172,7 +172,7 @@ async function installerNotifications(req, installerRowid) {
         message: `${job.client_name || "Client"} · due ${due} · ${location}`,
         at: safeStr(job.created_at || job.CREATEDTIME || at),
         tone: "warning",
-        href: "/installer",
+        href: "/installer/assigned",
       });
     } else if (safeStr(job.status).toLowerCase() === "outstanding") {
       items.push({
@@ -181,7 +181,7 @@ async function installerNotifications(req, installerRowid) {
         message: `${job.client_name || "Client"} · ${safeStr(job.outstanding_action) || "Action needed"} · due ${due}`,
         at,
         tone: "warning",
-        href: "/installer",
+        href: "/installer/outstanding",
       });
     } else if (safeStr(job.status).toLowerCase() === "completed") {
       items.push({
@@ -190,7 +190,7 @@ async function installerNotifications(req, installerRowid) {
         message: `${job.client_name || "Client"} · ${safeStr(job.completed_at).slice(0, 10) || "done"}`,
         at: safeStr(job.completed_at || at),
         tone: "success",
-        href: "/installer",
+        href: "/installer/completed",
       });
     }
   }
