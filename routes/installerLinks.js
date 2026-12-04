@@ -69,15 +69,13 @@ function createInstallerLinksRouter() {
   router.post("/api/installer-links", requireAuth, requireStaff, async (req, res) => {
     try {
       const name = safeStr(req.body?.name);
-      const referred_by = safeStr(req.body?.referred_by);
       const note = safeStr(req.body?.note);
       if (!name) return res.status(400).json({ ok: false, error: "Name is required" });
-      if (!referred_by) return res.status(400).json({ ok: false, error: "Referred by is required" });
       const token = crypto.randomBytes(12).toString("base64url");
       const row = await insertRow(req, "installer_links", {
         name,
         token,
-        referred_by,
+        referred_by: "",
         note,
         active: true,
         created_by: safeStr(req.user.email),
@@ -89,7 +87,7 @@ function createInstallerLinksRouter() {
         action: "installer_link.create",
         entity_type: "installer_link",
         entity_rowid: String(row.ROWID),
-        summary: `Created installer referral ${name}`,
+        summary: `Created installer invite ${name}`,
       });
       return res.status(201).json({ ok: true, link: { ...row, token, url: linkUrl(row.token || token) } });
     } catch (err) {
@@ -208,7 +206,7 @@ function createInstallerLinksRouter() {
       }
       return res.json({
         ok: true,
-        link: { name: link.name, referred_by: link.referred_by, note: link.note || "" },
+        link: { name: link.name, note: link.note || "" },
       });
     } catch (err) {
       return res.status(500).json({ ok: false, error: schemaHint(err) });
@@ -246,7 +244,7 @@ function createInstallerLinksRouter() {
       const password_hash = await bcrypt.hash(password, 10);
       const row = await insertRow(req, "installers", {
         installer_link_rowid: String(link.ROWID),
-        referred_by: safeStr(link.referred_by),
+        referred_by: "",
         company_name,
         contact_name,
         email,

@@ -10,7 +10,7 @@ const {
   escapeZcql,
   logActivity,
 } = require("../catalyst/datastore");
-const { requireAuth, requireStaff, safeStr } = require("../utils/authUtils");
+const { requireAuth, requireStaff, requireStaffOrInstaller, safeStr, isInstaller } = require("../utils/authUtils");
 const { nowUtcForCatalyst } = require("../utils/dateUtils");
 const { parseListPagination, listMeta } = require("../utils/pagination");
 const { ensurePaystackPlan } = require("../services/paystackSubscriptions");
@@ -18,12 +18,12 @@ const { centsFromStore, zarToCents } = require("../utils/money");
 
 function createPlansRouter() {
   const router = express.Router();
-  router.use("/api/plans", requireAuth, requireStaff);
 
-  router.get("/api/plans", async (req, res) => {
+  router.get("/api/plans", requireAuth, requireStaffOrInstaller, async (req, res) => {
     try {
       const productId = safeStr(req.query.product_rowid);
-      const active = safeStr(req.query.active);
+      let active = safeStr(req.query.active);
+      if (isInstaller(req.user)) active = "true";
       const parts = [];
       if (productId) parts.push(`product_rowid='${escapeZcql(productId)}'`);
       if (active === "true") parts.push("active = TRUE");
@@ -40,7 +40,7 @@ function createPlansRouter() {
     }
   });
 
-  router.get("/api/plans/:id", async (req, res) => {
+  router.get("/api/plans/:id", requireAuth, requireStaff, async (req, res) => {
     try {
       const plan = await findByRowId(req, "plans", req.params.id);
       if (!plan) return res.status(404).json({ ok: false, error: "Plan not found" });
@@ -50,7 +50,7 @@ function createPlansRouter() {
     }
   });
 
-  router.post("/api/plans", async (req, res) => {
+  router.post("/api/plans", requireAuth, requireStaff, async (req, res) => {
     try {
       const body = req.body || {};
       const name = safeStr(body.name);
@@ -110,7 +110,7 @@ function createPlansRouter() {
     }
   });
 
-  router.put("/api/plans/:id", async (req, res) => {
+  router.put("/api/plans/:id", requireAuth, requireStaff, async (req, res) => {
     try {
       const existing = await findByRowId(req, "plans", req.params.id);
       if (!existing) return res.status(404).json({ ok: false, error: "Plan not found" });

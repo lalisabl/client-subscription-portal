@@ -289,15 +289,19 @@ A staff-shared URL that starts a **new subscriber** on one plan. It is not a gen
 | plan_rowid | **Foreign Key** | — | **`plans`** | **Null** | plan the new subscriber joins |
 | promotion_rowid | Var Char | 40 | — | — | optional offer stamped onto new subscriptions |
 | promotion_name | Var Char | 150 | — | — | name copied when the link is created |
+| referred_by | Var Char | 150 | — | — | who referred the client (often installer company) |
+| installer_rowid | Var Char | 40 | — | — | installer who created/owns this invite link |
 | note | Text | — | — | — | optional note shown on the form |
 | active | Boolean | Default `true` | — | — | inactive links return “not available” |
-| created_by | Var Char | 120 | — | — | staff email |
+| created_by | Var Char | 120 | — | — | staff or installer email |
 | created_at | DateTime | — | — | — | |
 
 Also add on existing `subscriber_links` if the table already exists:
 
 - `promotion_rowid` (Var Char 40)
 - `promotion_name` (Var Char 150)
+- `referred_by` (Var Char 150)
+- `installer_rowid` (Var Char 40)
 
 Also add on existing tables (Console → edit table → add column):
 
@@ -313,13 +317,13 @@ Also add on existing tables (Console → edit table → add column):
 
 ## 14. `installer_links`
 
-A staff-shared URL for a **new installer**, separate from a subscriber link. Record who referred them.
+Staff invite URL for a **new installer** (admin creates the link and shares it). Installers do not need a `referred_by` — they later invite clients via subscriber links.
 
 | Column | Type | Max / options | Notes |
 |---|---|---|---|
 | name | Var Char | 120 · Search Index | label staff see |
 | token | Var Char | 64 · **IsUnique** · Search Index | public URL segment |
-| referred_by | Var Char | 150 | person, business, or partner |
+| referred_by | Var Char | 150 | unused / leave blank (legacy column) |
 | note | Text | — | shown on the application form |
 | active | Boolean | Default `true` | |
 | created_by | Var Char | 120 | staff email |

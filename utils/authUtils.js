@@ -103,6 +103,14 @@ function isClient(user) {
   return safeStr(user?.role).toLowerCase() === "client";
 }
 
+function isInstaller(user) {
+  return safeStr(user?.role).toLowerCase() === "installer";
+}
+
+function requireStaffOrInstaller(req, res, next) {
+  return requireRole("admin", "staff", "installer")(req, res, next);
+}
+
 module.exports = {
   safeStr,
   signToken,
@@ -111,8 +119,10 @@ module.exports = {
   requireAuth,
   requireRole,
   requireStaff,
+  requireStaffOrInstaller,
   requireClientScope,
   requireInternalSecret,
   isStaff,
   isClient,
+  isInstaller,
 };

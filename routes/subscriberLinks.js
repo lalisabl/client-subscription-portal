@@ -13,7 +13,7 @@ const {
   escapeZcql,
   logActivity,
 } = require("../catalyst/datastore");
-const { requireAuth, requireStaff, safeStr, signToken } = require("../utils/authUtils");
+const { requireAuth, requireStaffOrInstaller, safeStr, signToken, isStaff, isInstaller } = require("../utils/authUtils");
 const { nowUtcForCatalyst, todayYmdSa } = require("../utils/dateUtils");
 const { createInvoiceForSubscription } = require("../services/invoices");
 const { preparePaystackCheckout, shouldUsePaystackSubscriptionCheckout } = require("../services/checkout");
@@ -33,18 +33,30 @@ function linkUrl(token) {
 
 function schemaHint(err) {
   const msg = String(err?.message || err);
-  if (/subscriber_links|client_type|subscriber_link_rowid|site_name|property_address|contact_role|consent_records|promotion_rowid|promotion_name/i.test(msg)) {
-    return `${msg}. Add the subscriber_links table, promotion columns, and client property columns from datastore-schema.md, then try again.`;
+  if (/subscriber_links|client_type|subscriber_link_rowid|site_name|property_address|contact_role|consent_records|promotion_rowid|promotion_name|referred_by|installer_rowid/i.test(msg)) {
+    return `${msg}. Add the subscriber_links columns (including referred_by / installer_rowid) from datastore-schema.md, then try again.`;
   }
   return msg;
+}
+
+async function approvedInstallerForUser(req) {
+  const email = safeStr(req.user?.email).toLowerCase();
+  if (!email) return null;
+  return findOne(req, "installers", `email='${escapeZcql(email)}' AND status='approved'`);
 }
 
 function createSubscriberLinksRouter() {
   const router = express.Router();
 
-  router.get("/api/subscriber-links", requireAuth, requireStaff, async (req, res) => {
+  router.get("/api/subscriber-links", requireAuth, requireStaffOrInstaller, async (req, res) => {
     try {
-      const rows = await findMany(req, "subscriber_links", "", "CREATEDTIME DESC", 100, 0);
+      let where = "";
+      if (isInstaller(req.user)) {
+        const installer = await approvedInstallerForUser(req);
+        if (!installer) return res.status(403).json({ ok: false, error: "Installer profile not found" });
+        where = `installer_rowid='${escapeZcql(installer.ROWID)}'`;
+      }
+      const rows = await findMany(req, "subscriber_links", where, "CREATEDTIME DESC", 100, 0);
       const enriched = [];
       for (const row of rows) {
         const plan = row.plan_rowid ? await findByRowId(req, "plans", row.plan_rowid) : null;
@@ -75,7 +87,7 @@ function createSubscriberLinksRouter() {
     }
   });
 
-  router.post("/api/subscriber-links", requireAuth, requireStaff, async (req, res) => {
+  router.post("/api/subscriber-links", requireAuth, requireStaffOrInstaller, async (req, res) => {
     try {
       const name = safeStr(req.body?.name);
       const plan_rowid = safeStr(req.body?.plan_rowid);
@@ -87,11 +99,31 @@ function createSubscriberLinksRouter() {
         return res.status(400).json({ ok: false, error: "Choose an active plan" });
       }
 
+      let installer_rowid = "";
+      let referred_by = "";
+      if (isInstaller(req.user)) {
+        const installer = await approvedInstallerForUser(req);
+        if (!installer) return res.status(403).json({ ok: false, error: "Installer profile not found" });
+        installer_rowid = String(installer.ROWID);
+        referred_by = safeStr(installer.company_name) || safeStr(installer.contact_name) || safeStr(installer.email);
+      } else if (isStaff(req.user)) {
+        referred_by = safeStr(req.body?.referred_by);
+        installer_rowid = safeStr(req.body?.installer_rowid);
+        if (installer_rowid && !referred_by) {
+          const installer = await findByRowId(req, "installers", installer_rowid);
+          if (installer) {
+            referred_by = safeStr(installer.company_name) || safeStr(installer.contact_name);
+          }
+        }
+      }
+
       let promoFields = { promotion_rowid: "", promotion_name: "" };
-      try {
-        promoFields = await resolvePromotionFields(req, req.body?.promotion_rowid);
-      } catch (promoErr) {
-        return res.status(promoErr.status || 400).json({ ok: false, error: String(promoErr.message || promoErr) });
+      if (isStaff(req.user)) {
+        try {
+          promoFields = await resolvePromotionFields(req, req.body?.promotion_rowid);
+        } catch (promoErr) {
+          return res.status(promoErr.status || 400).json({ ok: false, error: String(promoErr.message || promoErr) });
+        }
       }
 
       const token = crypto.randomBytes(12).toString("base64url");
@@ -100,6 +132,8 @@ function createSubscriberLinksRouter() {
         token,
         plan_rowid: String(plan.ROWID),
         note,
+        referred_by,
+        installer_rowid,
         promotion_rowid: promoFields.promotion_rowid,
         promotion_name: promoFields.promotion_name,
         active: true,
@@ -113,7 +147,9 @@ function createSubscriberLinksRouter() {
         action: "subscriber_link.create",
         entity_type: "subscriber_link",
         entity_rowid: String(row.ROWID),
-        summary: `Created subscriber link ${name}`,
+        summary: referred_by
+          ? `Created subscriber link ${name} (referred by ${referred_by})`
+          : `Created subscriber link ${name}`,
       });
 
       return res.status(201).json({
@@ -125,10 +161,16 @@ function createSubscriberLinksRouter() {
     }
   });
 
-  router.post("/api/subscriber-links/:id/active", requireAuth, requireStaff, async (req, res) => {
+  router.post("/api/subscriber-links/:id/active", requireAuth, requireStaffOrInstaller, async (req, res) => {
     try {
       const row = await findByRowId(req, "subscriber_links", req.params.id);
       if (!row) return res.status(404).json({ ok: false, error: "Link not found" });
+      if (isInstaller(req.user)) {
+        const installer = await approvedInstallerForUser(req);
+        if (!installer || String(row.installer_rowid) !== String(installer.ROWID)) {
+          return res.status(403).json({ ok: false, error: "Forbidden" });
+        }
+      }
       const active = !(String(row.active) === "false" || row.active === false);
       await updateRow(req, "subscriber_links", row.ROWID, { active: !active });
       const updated = await findByRowId(req, "subscriber_links", row.ROWID);
@@ -256,6 +298,7 @@ function createSubscriberLinksRouter() {
       created.consentId = String(consent.ROWID);
 
       const start_date = todayYmdSa();
+      const referred_by = safeStr(link.referred_by);
       const sub = await insertRow(req, "subscriptions", {
         client_rowid: String(client.ROWID),
         plan_rowid: String(plan.ROWID),
@@ -267,6 +310,7 @@ function createSubscriberLinksRouter() {
         cycles: Number(plan.cycles || 0),
         start_date,
         next_run_date: start_date,
+        referred_by,
         promotion_rowid: safeStr(link.promotion_rowid),
         promotion_name: safeStr(link.promotion_name),
         created_by: `link:${link.token}`,
