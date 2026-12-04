@@ -77,30 +77,87 @@ async function findInstallerLinks(req, installer) {
   );
 }
 
-/** Insert a link, dropping optional columns that are not in Catalyst yet. */
+function installerLabel(installer) {
+  if (!installer) return "";
+  return safeStr(installer.company_name) || safeStr(installer.contact_name) || safeStr(installer.email);
+}
+
+/** Map approved installer emails → rows (for referred_by fallback when the column is missing). */
+async function installerByEmailMap(req) {
+  const map = new Map();
+  try {
+    const rows = await findMany(req, "installers", "status='approved'", "CREATEDTIME DESC", 200, 0);
+    for (const row of rows) {
+      const email = safeStr(row.email).toLowerCase();
+      if (email) map.set(email, row);
+    }
+  } catch {
+    // ignore — referred_by enrichment is best-effort
+  }
+  return map;
+}
+
+/**
+ * Prefer stored referred_by; otherwise derive from the installer who created the link.
+ * Needed when subscriber_links.referred_by is not in Catalyst yet.
+ */
+function resolveReferredBy(row, installerMap) {
+  const stored = safeStr(row?.referred_by);
+  if (stored) return stored;
+  const email = safeStr(row?.created_by).toLowerCase();
+  if (!email || !installerMap) return "";
+  return installerLabel(installerMap.get(email));
+}
+
+/** Drop order when Catalyst rejects optional fields. Keep referred_by as long as possible. */
+const OPTIONAL_LINK_COLUMNS = [
+  "installer_rowid",
+  "promotion_rowid",
+  "promotion_name",
+  "note",
+  "referred_by",
+];
+
+/** Drop blank optional fields — Catalyst often rejects empty strings as INVALID_INPUT. */
+function compactLinkPayload(data) {
+  const out = {};
+  for (const [key, value] of Object.entries(data || {})) {
+    if (value === undefined || value === null) continue;
+    if (typeof value === "string" && value.trim() === "" && OPTIONAL_LINK_COLUMNS.includes(key)) {
+      continue;
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
+/** Insert a link, omitting blank/optional columns Catalyst rejects. */
 async function insertSubscriberLink(req, data) {
-  const payload = { ...data };
-  for (let attempt = 0; attempt < 5; attempt += 1) {
+  const payload = compactLinkPayload(data);
+  for (let attempt = 0; attempt < 8; attempt += 1) {
     try {
       return await insertRow(req, "subscriber_links", payload);
     } catch (err) {
-      if (isUnknownColumn(err, "installer_rowid") && "installer_rowid" in payload) {
-        delete payload.installer_rowid;
-        continue;
+      const msg = String(err?.message || err);
+      console.error("subscriber_link_insert_failed", msg, "| keys:", Object.keys(payload));
+
+      let dropped = null;
+      for (const col of OPTIONAL_LINK_COLUMNS) {
+        if (col in payload && isUnknownColumn(err, col)) {
+          dropped = col;
+          break;
+        }
       }
-      if (isUnknownColumn(err, "referred_by") && "referred_by" in payload) {
-        delete payload.referred_by;
-        continue;
+      if (!dropped && /INVALID_INPUT|Invalid input value/i.test(msg)) {
+        for (const col of OPTIONAL_LINK_COLUMNS) {
+          if (col in payload) {
+            dropped = col;
+            break;
+          }
+        }
       }
-      if (
-        (isUnknownColumn(err, "promotion_rowid") || isUnknownColumn(err, "promotion_name")) &&
-        ("promotion_rowid" in payload || "promotion_name" in payload)
-      ) {
-        delete payload.promotion_rowid;
-        delete payload.promotion_name;
-        continue;
-      }
-      throw err;
+      if (!dropped) throw err;
+      delete payload[dropped];
     }
   }
   return insertRow(req, "subscriber_links", payload);
@@ -119,6 +176,7 @@ function createSubscriberLinksRouter() {
       } else {
         rows = await findMany(req, "subscriber_links", "", "CREATEDTIME DESC", 100, 0);
       }
+      const installerMap = await installerByEmailMap(req);
       const enriched = [];
       for (const row of rows) {
         const plan = row.plan_rowid ? await findByRowId(req, "plans", row.plan_rowid) : null;
@@ -138,6 +196,7 @@ function createSubscriberLinksRouter() {
         }
         enriched.push({
           ...row,
+          referred_by: resolveReferredBy(row, installerMap),
           plan: plan ? { ROWID: plan.ROWID, name: plan.name, amount_cents: plan.amount_cents, frequency: plan.frequency } : null,
           url: linkUrl(row.token),
           uses,
@@ -189,19 +248,24 @@ function createSubscriberLinksRouter() {
       }
 
       const token = crypto.randomBytes(12).toString("base64url");
-      const row = await insertSubscriberLink(req, {
+      // Keep the insert lean: blank optional fields and missing Catalyst columns
+      // (installer_rowid / promotion_*) cause INVALID_INPUT. Installer ownership uses created_by.
+      const linkData = {
         name,
         token,
         plan_rowid: String(plan.ROWID),
-        note,
-        referred_by,
-        installer_rowid,
-        promotion_rowid: promoFields.promotion_rowid,
-        promotion_name: promoFields.promotion_name,
         active: true,
         created_by: safeStr(req.user.email).toLowerCase(),
         created_at: nowUtcForCatalyst(),
-      });
+      };
+      if (note) linkData.note = note;
+      if (referred_by) linkData.referred_by = referred_by;
+      if (isStaff(req.user) && installer_rowid) linkData.installer_rowid = installer_rowid;
+      if (isStaff(req.user) && promoFields.promotion_rowid) {
+        linkData.promotion_rowid = promoFields.promotion_rowid;
+        linkData.promotion_name = promoFields.promotion_name;
+      }
+      const row = await insertSubscriberLink(req, linkData);
 
       await logActivity(req, {
         actor_type: req.user.role,
@@ -216,7 +280,12 @@ function createSubscriberLinksRouter() {
 
       return res.status(201).json({
         ok: true,
-        link: { ...row, url: linkUrl(row.token || token) },
+        link: {
+          ...row,
+          // Echo referrer even when the Catalyst column was missing and could not be stored.
+          referred_by: safeStr(row.referred_by) || referred_by,
+          url: linkUrl(row.token || token),
+        },
       });
     } catch (err) {
       return res.status(500).json({ ok: false, error: schemaHint(err) });
@@ -360,7 +429,18 @@ function createSubscriberLinksRouter() {
       created.consentId = String(consent.ROWID);
 
       const start_date = todayYmdSa();
-      const referred_by = safeStr(link.referred_by);
+      let referred_by = safeStr(link.referred_by);
+      if (!referred_by) {
+        const creatorEmail = safeStr(link.created_by).toLowerCase();
+        if (creatorEmail) {
+          const creatorInstaller = await findOne(
+            req,
+            "installers",
+            `email='${escapeZcql(creatorEmail)}' AND status='approved'`,
+          ).catch(() => null);
+          referred_by = installerLabel(creatorInstaller);
+        }
+      }
       const sub = await insertRow(req, "subscriptions", {
         client_rowid: String(client.ROWID),
         plan_rowid: String(plan.ROWID),
