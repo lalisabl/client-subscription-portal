@@ -1,7 +1,7 @@
 "use strict";
 
 const express = require("express");
-const { findByRowId, findMany, updateRow, escapeZcql } = require("../catalyst/datastore");
+const { findByRowId, findMany, findOne, updateRow, escapeZcql } = require("../catalyst/datastore");
 const { requireAuth, requireClientScope, isStaff, safeStr } = require("../utils/authUtils");
 const { formatZAR } = require("../services/invoices");
 const { generateSubscriptionManageLink } = require("../services/paystack");
@@ -27,6 +27,42 @@ function createPortalRouter() {
       const client = await findByRowId(req, "clients", id);
       if (!client) return res.status(404).json({ ok: false, error: "Client not found" });
       return res.json({ ok: true, client });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: String(err?.message || err) });
+    }
+  });
+
+  /** Client updates their own contact details. Login email stays with staff. */
+  router.put("/api/portal/me", requireAuth, requireClientScope, async (req, res) => {
+    try {
+      const id = clientId(req);
+      if (!id) return res.status(400).json({ ok: false, error: "No client linked" });
+      const client = await findByRowId(req, "clients", id);
+      if (!client) return res.status(404).json({ ok: false, error: "Client not found" });
+      if (isStaff(req.user) && String(req.user.client_rowid || "") !== String(id)) {
+        return res.status(403).json({ ok: false, error: "Use the staff client screen to edit this account" });
+      }
+
+      const body = req.body || {};
+      const updates = {};
+      ["name", "contact_person", "phone", "billing_address"].forEach((key) => {
+        if (body[key] !== undefined) updates[key] = safeStr(body[key]);
+      });
+      if (!updates.name && body.name !== undefined) {
+        return res.status(400).json({ ok: false, error: "Name is required" });
+      }
+      if (Object.keys(updates).length) {
+        await updateRow(req, "clients", id, updates);
+      }
+      if (updates.contact_person || updates.name) {
+        const portalUser = await findOne(req, "users", `client_rowid='${escapeZcql(id)}' AND role='client'`);
+        if (portalUser) {
+          await updateRow(req, "users", portalUser.ROWID, {
+            name: updates.contact_person || updates.name || portalUser.name,
+          });
+        }
+      }
+      return res.json({ ok: true, client: await findByRowId(req, "clients", id) });
     } catch (err) {
       return res.status(500).json({ ok: false, error: String(err?.message || err) });
     }

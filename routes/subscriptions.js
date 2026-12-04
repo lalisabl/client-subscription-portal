@@ -12,7 +12,7 @@ const {
   logActivity,
 } = require("../catalyst/datastore");
 const { requireAuth, requireStaff, safeStr } = require("../utils/authUtils");
-const { nowUtcForCatalyst, todayYmdSa, nextRunFromFrequency } = require("../utils/dateUtils");
+const { nowUtcForCatalyst, todayYmdSa, nextRunFromFrequency, addDaysYmd, endOfMonthYmd } = require("../utils/dateUtils");
 const {
   checkoutForSubscription,
   preparePaystackCheckout,
@@ -37,10 +37,22 @@ function createSubscriptionsRouter() {
       const status = safeStr(req.query.status);
       const clientId = safeStr(req.query.client_rowid);
       const q = safeStr(req.query.q);
+      const nextBill = safeStr(req.query.next_bill).toLowerCase();
       const { limit, offset } = parseListPagination(req);
       let where = "1=1";
       if (status && status !== "all") where += ` AND status='${escapeZcql(status)}'`;
       if (clientId) where += ` AND client_rowid='${escapeZcql(clientId)}'`;
+      const today = todayYmdSa();
+      if (nextBill === "this_week") {
+        where += ` AND next_run_date>='${escapeZcql(today)}' AND next_run_date<='${escapeZcql(addDaysYmd(today, 6))}'`;
+      } else if (nextBill === "this_month") {
+        where += ` AND next_run_date>='${escapeZcql(today)}' AND next_run_date<='${escapeZcql(endOfMonthYmd(today))}'`;
+      } else if (nextBill === "range") {
+        const from = safeStr(req.query.next_from);
+        const to = safeStr(req.query.next_to);
+        if (from) where += ` AND next_run_date>='${escapeZcql(from)}'`;
+        if (to) where += ` AND next_run_date<='${escapeZcql(to)}'`;
+      }
       if (q) {
         const like = escapeZcql(q);
         const [clientHits, planHits] = await Promise.all([

@@ -38,6 +38,20 @@ function ymdFromParts(y, mo, d) {
   return `${y}-${pad2(mo)}-${pad2(d)}`;
 }
 
+function addDaysYmd(ymd, days) {
+  const p = parseYmd(ymd);
+  if (!p) return "";
+  const date = new Date(Date.UTC(p.y, p.mo - 1, p.d + Number(days || 0)));
+  return ymdFromParts(date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate());
+}
+
+function endOfMonthYmd(ymd) {
+  const p = parseYmd(ymd);
+  if (!p) return "";
+  const date = new Date(Date.UTC(p.y, p.mo, 0));
+  return ymdFromParts(date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate());
+}
+
 function addMonthsYmd(ymd, months) {
   const p = parseYmd(ymd);
   if (!p) return "";
@@ -97,6 +111,8 @@ module.exports = {
   nowUtcForCatalyst,
   parseYmd,
   ymdFromParts,
+  addDaysYmd,
+  endOfMonthYmd,
   addMonthsYmd,
   addYearsYmd,
   nextRunFromFrequency,

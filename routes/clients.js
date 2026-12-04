@@ -237,6 +237,88 @@ function createClientsRouter() {
     }
   });
 
+  /** Move portal access to a new administrator. The client and subscriptions stay the same. */
+  router.post("/api/clients/:id/portal-admin", async (req, res) => {
+    try {
+      const client = await findByRowId(req, "clients", req.params.id);
+      if (!client) return res.status(404).json({ ok: false, error: "Client not found" });
+
+      let portalUser = await findOne(req, "users", `client_rowid='${escapeZcql(client.ROWID)}' AND role='client'`);
+      if (!portalUser && client.email) {
+        portalUser = await findOne(req, "users", `email='${escapeZcql(safeStr(client.email).toLowerCase())}' AND role='client'`);
+      }
+      if (!portalUser) {
+        return res.status(400).json({ ok: false, error: "Create a portal login before changing the administrator" });
+      }
+
+      const email = safeStr(req.body?.email).toLowerCase();
+      const contact_person = safeStr(req.body?.contact_person);
+      const password = safeStr(req.body?.password) || crypto.randomBytes(6).toString("base64url");
+      if (!email || !email.includes("@")) {
+        return res.status(400).json({ ok: false, error: "A valid email is required" });
+      }
+      if (password.length < 8) {
+        return res.status(400).json({ ok: false, error: "Password must be at least 8 characters" });
+      }
+
+      const taken = await findOne(req, "users", `email='${escapeZcql(email)}'`);
+      if (taken && String(taken.ROWID) !== String(portalUser.ROWID)) {
+        return res.status(409).json({ ok: false, error: "That email is already used by another login" });
+      }
+
+      const password_hash = await bcrypt.hash(password, 10);
+      const displayName = contact_person || safeStr(client.contact_person) || safeStr(client.name);
+      await updateRow(req, "users", portalUser.ROWID, {
+        email,
+        name: displayName,
+        password_hash,
+        client_rowid: String(client.ROWID),
+      });
+      await updateRow(req, "clients", client.ROWID, {
+        email,
+        ...(contact_person ? { contact_person } : {}),
+      });
+
+      const loginUrl = `${safeStr(process.env.PORTAL_BASE_URL || "http://localhost:5173").replace(/\/+$/, "")}/login`;
+      let mail = null;
+      try {
+        mail = await sendClientCredentialsEmail({
+          to: email,
+          name: displayName,
+          email,
+          password,
+          loginUrl,
+          req,
+        });
+      } catch (mailErr) {
+        console.error("portal_admin_email_failed", mailErr);
+        mail = { failed: true, error: String(mailErr?.message || mailErr) };
+      }
+
+      await logActivity(req, {
+        actor_type: req.user.role,
+        actor_email: req.user.email,
+        action: "client.portal_admin",
+        entity_type: "client",
+        entity_rowid: String(client.ROWID),
+        summary: `Portal login moved to ${email}`,
+      });
+
+      return res.json({
+        ok: true,
+        credentials: {
+          email,
+          password,
+          emailSkipped: !!mail?.skipped,
+          emailFailed: !!mail?.failed,
+        },
+        client: await findByRowId(req, "clients", client.ROWID),
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: String(err?.message || err) });
+    }
+  });
+
   router.put("/api/clients/:id", async (req, res) => {
     try {
       const existing = await findByRowId(req, "clients", req.params.id);
