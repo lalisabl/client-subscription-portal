@@ -1,6 +1,22 @@
 "use strict";
 
-require("dotenv").config({ path: require("path").join(__dirname, ".env") });
+const fs = require("fs");
+const path = require("path");
+const dotenv = require("dotenv");
+
+const envPath = path.join(__dirname, ".env");
+dotenv.config({ path: envPath });
+
+// catalyst serve injects app-config.json (live URLs) before this file runs.
+// dotenv does not override those, so a local link was built with the live portal URL.
+// When backend/.env exists, its portal URLs win. AppSail has no .env, so live keeps app-config.
+if (fs.existsSync(envPath)) {
+  const parsed = dotenv.parse(fs.readFileSync(envPath));
+  for (const key of ["PORTAL_BASE_URL", "API_PUBLIC_URL"]) {
+    const value = String(parsed[key] || "").trim();
+    if (value) process.env[key] = value;
+  }
+}
 
 const express = require("express");
 
