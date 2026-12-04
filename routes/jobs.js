@@ -194,6 +194,20 @@ function createJobsRouter() {
     }
   });
 
+  router.get("/api/jobs/:id", requireAuth, requireStaff, async (req, res) => {
+    try {
+      const row = await findByRowId(req, "installer_jobs", req.params.id);
+      if (!row) return res.status(404).json({ ok: false, error: "Job not found" });
+      const evidenceMap = await evidenceForJobs(req, [row]);
+      return res.json({
+        ok: true,
+        job: { ...row, evidence: evidenceMap[String(row.ROWID)] || [] },
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: schemaHint(err) });
+    }
+  });
+
   router.post("/api/jobs", requireAuth, requireStaff, async (req, res) => {
     try {
       const subscription_rowid = safeStr(req.body?.subscription_rowid);
@@ -262,6 +276,46 @@ function createJobsRouter() {
           : `Created unassigned job for ${row.client_name}`,
       });
       return res.status(201).json({ ok: true, job: row });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: schemaHint(err) });
+    }
+  });
+
+  /** Staff: edit job details (due, location, outstanding action, notes). */
+  router.patch("/api/jobs/:id", requireAuth, requireStaff, async (req, res) => {
+    try {
+      const row = await findByRowId(req, "installer_jobs", req.params.id);
+      if (!row) return res.status(404).json({ ok: false, error: "Job not found" });
+      if (safeStr(row.status).toLowerCase() === "completed") {
+        return res.status(400).json({ ok: false, error: "A completed job cannot be edited" });
+      }
+      const updates = { updated_at: nowUtcForCatalyst() };
+      if (req.body?.allocation_date !== undefined) {
+        updates.allocation_date = safeStr(req.body.allocation_date) || safeStr(row.allocation_date);
+      }
+      if (req.body?.due_date !== undefined) updates.due_date = safeStr(req.body.due_date);
+      if (req.body?.location !== undefined) updates.location = safeStr(req.body.location);
+      if (req.body?.outstanding_action !== undefined) {
+        updates.outstanding_action = safeStr(req.body.outstanding_action);
+      }
+      if (req.body?.note !== undefined) updates.note = safeStr(req.body.note);
+      if (req.body?.installer_note !== undefined) {
+        updates.installer_note = safeStr(req.body.installer_note);
+      }
+      const editable = ["allocation_date", "due_date", "location", "outstanding_action", "note", "installer_note"];
+      if (!editable.some((key) => key in updates)) {
+        return res.status(400).json({ ok: false, error: "Nothing to update" });
+      }
+      await updateJobRow(req, row.ROWID, updates);
+      await logActivity(req, {
+        actor_type: req.user.role,
+        actor_email: req.user.email,
+        action: "job.update",
+        entity_type: "installer_job",
+        entity_rowid: String(row.ROWID),
+        summary: `Updated job details for ${row.client_name || "client"}`,
+      });
+      return res.json({ ok: true, job: await findByRowId(req, "installer_jobs", row.ROWID) });
     } catch (err) {
       return res.status(500).json({ ok: false, error: schemaHint(err) });
     }
