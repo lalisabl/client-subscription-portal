@@ -194,10 +194,19 @@ function createJobsRouter() {
     }
   });
 
-  router.get("/api/jobs/:id", requireAuth, requireStaff, async (req, res) => {
+  router.get("/api/jobs/:id", requireAuth, async (req, res) => {
     try {
       const row = await findByRowId(req, "installer_jobs", req.params.id);
       if (!row) return res.status(404).json({ ok: false, error: "Job not found" });
+      const role = safeStr(req.user.role).toLowerCase();
+      if (role === "installer") {
+        const me = await installerProfile(req);
+        if (!me || !row.installer_rowid || String(me.ROWID) !== String(row.installer_rowid)) {
+          return res.status(403).json({ ok: false, error: "Forbidden" });
+        }
+      } else if (role !== "admin" && role !== "staff") {
+        return res.status(403).json({ ok: false, error: "Forbidden" });
+      }
       const evidenceMap = await evidenceForJobs(req, [row]);
       return res.json({
         ok: true,
@@ -399,6 +408,28 @@ function createJobsRouter() {
         updates.note = safeStr(req.body.note);
       }
       if (status === "completed") {
+        if (role === "installer") {
+          let evidenceCount = 0;
+          try {
+            const files = await findMany(
+              req,
+              "job_evidence",
+              `job_rowid='${escapeZcql(row.ROWID)}'`,
+              "CREATEDTIME DESC",
+              1,
+              0,
+            );
+            evidenceCount = files.length;
+          } catch {
+            evidenceCount = 0;
+          }
+          if (!evidenceCount) {
+            return res.status(400).json({
+              ok: false,
+              error: "Upload evidence before marking this job complete",
+            });
+          }
+        }
         updates.completed_at = nowUtcForCatalyst();
         updates.needs_info = false;
       }
