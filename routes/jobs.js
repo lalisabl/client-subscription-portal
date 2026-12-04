@@ -16,7 +16,7 @@ const { requireAuth, requireStaff, safeStr } = require("../utils/authUtils");
 const { nowUtcForCatalyst, todayYmdSa } = require("../utils/dateUtils");
 const { putBuffer, getObjectBuffer, safeFileName, bucketName } = require("../services/stratusStorage");
 
-const JOB_STATUSES = ["assigned", "outstanding", "completed"];
+const JOB_STATUSES = ["unassigned", "assigned", "outstanding", "completed"];
 const ALLOWED_EXT = new Set([".pdf", ".png", ".jpg", ".jpeg", ".webp"]);
 
 const upload = multer({
@@ -107,31 +107,38 @@ function createJobsRouter() {
       const allocation_date = safeStr(req.body?.allocation_date) || todayYmdSa();
       const due_date = safeStr(req.body?.due_date);
       let location = safeStr(req.body?.location);
-      if (!subscription_rowid || !installer_rowid) {
-        return res.status(400).json({ ok: false, error: "Subscription and installer are required" });
+      if (!subscription_rowid) {
+        return res.status(400).json({ ok: false, error: "Subscription is required" });
       }
       const sub = await findByRowId(req, "subscriptions", subscription_rowid);
       if (!sub) return res.status(404).json({ ok: false, error: "Subscription not found" });
-      const installer = await findByRowId(req, "installers", installer_rowid);
-      if (!installer || safeStr(installer.status).toLowerCase() !== "approved") {
-        return res.status(400).json({ ok: false, error: "Choose an approved installer" });
+
+      let installer = null;
+      if (installer_rowid) {
+        installer = await findByRowId(req, "installers", installer_rowid);
+        if (!installer || safeStr(installer.status).toLowerCase() !== "approved") {
+          return res.status(400).json({ ok: false, error: "Choose an approved installer" });
+        }
       }
+
       const client = await findByRowId(req, "clients", sub.client_rowid);
       if (!location) location = clientLocation(client);
+      const status = installer ? "assigned" : "unassigned";
       const row = await insertRow(req, "installer_jobs", {
         subscription_rowid,
         client_rowid: String(sub.client_rowid || ""),
         client_name: safeStr(client?.name),
-        installer_rowid: String(installer.ROWID),
-        installer_name: safeStr(installer.company_name) || safeStr(installer.contact_name),
-        status: "assigned",
+        installer_rowid: installer ? String(installer.ROWID) : "",
+        installer_name: installer
+          ? safeStr(installer.company_name) || safeStr(installer.contact_name)
+          : "",
+        status,
         allocation_date,
         due_date,
         location,
         outstanding_action: outstanding_action || "Confirm site visit and complete installation",
         note,
         installer_note: "",
-        staff_message: "",
         needs_info: false,
         completed_at: "",
         created_by: safeStr(req.user.email),
@@ -139,9 +146,9 @@ function createJobsRouter() {
         updated_at: nowUtcForCatalyst(),
       });
       await updateRow(req, "subscriptions", sub.ROWID, {
-        installation_company: safeStr(installer.company_name),
+        installation_company: installer ? safeStr(installer.company_name) : "",
         allocation_date,
-        allocation_status: "assigned",
+        allocation_status: status,
         updated_at: nowUtcForCatalyst(),
       }).catch(() => {});
       await logActivity(req, {
@@ -150,9 +157,56 @@ function createJobsRouter() {
         action: "job.create",
         entity_type: "installer_job",
         entity_rowid: String(row.ROWID),
-        summary: `Assigned job to ${row.installer_name} for ${row.client_name}`,
+        summary: installer
+          ? `Created job for ${row.client_name}, assigned to ${row.installer_name}`
+          : `Created unassigned job for ${row.client_name}`,
       });
       return res.status(201).json({ ok: true, job: row });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: schemaHint(err) });
+    }
+  });
+
+  /** Staff: assign or reassign an installer on an existing job. */
+  router.post("/api/jobs/:id/assign", requireAuth, requireStaff, async (req, res) => {
+    try {
+      const row = await findByRowId(req, "installer_jobs", req.params.id);
+      if (!row) return res.status(404).json({ ok: false, error: "Job not found" });
+      if (safeStr(row.status).toLowerCase() === "completed") {
+        return res.status(400).json({ ok: false, error: "A completed job cannot be reassigned" });
+      }
+      const installer_rowid = safeStr(req.body?.installer_rowid);
+      if (!installer_rowid) {
+        return res.status(400).json({ ok: false, error: "Choose an installer" });
+      }
+      const installer = await findByRowId(req, "installers", installer_rowid);
+      if (!installer || safeStr(installer.status).toLowerCase() !== "approved") {
+        return res.status(400).json({ ok: false, error: "Choose an approved installer" });
+      }
+      const installer_name = safeStr(installer.company_name) || safeStr(installer.contact_name);
+      const nextStatus = safeStr(row.status).toLowerCase() === "unassigned" ? "assigned" : safeStr(row.status).toLowerCase() || "assigned";
+      await updateRow(req, "installer_jobs", row.ROWID, {
+        installer_rowid: String(installer.ROWID),
+        installer_name,
+        status: nextStatus === "unassigned" ? "assigned" : nextStatus,
+        updated_at: nowUtcForCatalyst(),
+      });
+      if (row.subscription_rowid) {
+        await updateRow(req, "subscriptions", row.subscription_rowid, {
+          installation_company: safeStr(installer.company_name),
+          allocation_status: nextStatus === "unassigned" ? "assigned" : nextStatus,
+          updated_at: nowUtcForCatalyst(),
+        }).catch(() => {});
+      }
+      await logActivity(req, {
+        actor_type: req.user.role,
+        actor_email: req.user.email,
+        action: "job.assign",
+        entity_type: "installer_job",
+        entity_rowid: String(row.ROWID),
+        summary: `Assigned job for ${row.client_name} to ${installer_name}`,
+      });
+      return res.json({ ok: true, job: await findByRowId(req, "installer_jobs", row.ROWID) });
     } catch (err) {
       return res.status(500).json({ ok: false, error: schemaHint(err) });
     }
@@ -164,17 +218,20 @@ function createJobsRouter() {
       if (!row) return res.status(404).json({ ok: false, error: "Job not found" });
       const status = safeStr(req.body?.status).toLowerCase();
       const installer_note = safeStr(req.body?.installer_note);
-      if (!JOB_STATUSES.includes(status)) {
+      if (!JOB_STATUSES.includes(status) || status === "unassigned") {
         return res.status(400).json({ ok: false, error: "Status must be assigned, outstanding, or completed" });
       }
       const role = safeStr(req.user.role).toLowerCase();
       if (role === "installer") {
         const me = await installerProfile(req);
-        if (!me || String(me.ROWID) !== String(row.installer_rowid)) {
+        if (!me || !row.installer_rowid || String(me.ROWID) !== String(row.installer_rowid)) {
           return res.status(403).json({ ok: false, error: "Forbidden" });
         }
       } else if (role !== "admin" && role !== "staff") {
         return res.status(403).json({ ok: false, error: "Forbidden" });
+      }
+      if (!safeStr(row.installer_rowid) && (role === "admin" || role === "staff")) {
+        return res.status(400).json({ ok: false, error: "Assign an installer before changing job status" });
       }
       const updates = {
         status,
@@ -211,16 +268,19 @@ function createJobsRouter() {
     try {
       const row = await findByRowId(req, "installer_jobs", req.params.id);
       if (!row) return res.status(404).json({ ok: false, error: "Job not found" });
-      const staff_message = safeStr(req.body?.staff_message);
+      const staff_message = safeStr(req.body?.staff_message || req.body?.note);
       const needs_info = req.body?.needs_info !== false && req.body?.needs_info !== "false";
       if (needs_info && !staff_message) {
         return res.status(400).json({ ok: false, error: "Say what information is still needed" });
       }
-      await updateRow(req, "installer_jobs", row.ROWID, {
+      // Store the request text in `note` (existing column). Do not write `staff_message`
+      // unless that optional column has been added in Catalyst.
+      const updates = {
         needs_info,
-        staff_message: needs_info ? staff_message : "",
         updated_at: nowUtcForCatalyst(),
-      });
+      };
+      if (needs_info) updates.note = staff_message;
+      await updateRow(req, "installer_jobs", row.ROWID, updates);
       return res.json({ ok: true, job: await findByRowId(req, "installer_jobs", row.ROWID) });
     } catch (err) {
       return res.status(500).json({ ok: false, error: schemaHint(err) });

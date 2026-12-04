@@ -391,14 +391,13 @@ Staff assign a subscription to an approved installer. The installer sees assigne
 | client_name | Var Char | 150 | |
 | installer_rowid | Var Char | 40 · Search Index | |
 | installer_name | Var Char | 150 | |
-| status | Var Char | 20 · Default `assigned` | `assigned` \| `outstanding` \| `completed` |
+| status | Var Char | 20 · Default `unassigned` | `unassigned` \| `assigned` \| `outstanding` \| `completed` |
 | allocation_date | Date | — | |
 | due_date | Date | — | when the job should be done |
 | location | Text | — | site / service address |
 | outstanding_action | Text | — | what is still left to do |
-| note | Text | — | staff note |
+| note | Text | — | staff note; also holds the “needs info” message when `needs_info` is true |
 | installer_note | Text | — | note from the installer |
-| staff_message | Text | — | shown when more information is needed |
 | needs_info | Boolean | Default `false` | staff asked for more info / evidence |
 | completed_at | DateTime | — | set when status becomes completed |
 | created_by | Var Char | 120 | |
@@ -407,7 +406,7 @@ Staff assign a subscription to an approved installer. The installer sees assigne
 
 Also add on an existing `installer_jobs` table if you created it earlier:
 
-- `due_date`, `location`, `outstanding_action`, `staff_message`, `needs_info`, `completed_at`
+- `due_date`, `location`, `outstanding_action`, `needs_info`, `completed_at`
 
 ## 19. `promotions`
 

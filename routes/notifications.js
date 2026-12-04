@@ -159,7 +159,7 @@ async function installerNotifications(req, installerRowid) {
       items.push({
         id: `job-info-${job.ROWID}`,
         title: `${job.client_name || "Job"} needs more information`,
-        message: safeStr(job.staff_message) || "Manvic asked for an update or evidence",
+        message: safeStr(job.staff_message) || safeStr(job.note) || "Manvic asked for an update or evidence",
         at,
         tone: "warning",
         href: "/installer/outstanding",
