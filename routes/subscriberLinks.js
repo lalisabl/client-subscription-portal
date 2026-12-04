@@ -131,6 +131,29 @@ function compactLinkPayload(data) {
   return out;
 }
 
+async function retryOptionalColumns(err, payload, label) {
+  const msg = String(err?.message || err);
+  console.error(label, msg, "| keys:", Object.keys(payload));
+  let dropped = null;
+  for (const col of OPTIONAL_LINK_COLUMNS) {
+    if (col in payload && isUnknownColumn(err, col)) {
+      dropped = col;
+      break;
+    }
+  }
+  if (!dropped && /INVALID_INPUT|Invalid input value/i.test(msg)) {
+    for (const col of OPTIONAL_LINK_COLUMNS) {
+      if (col in payload) {
+        dropped = col;
+        break;
+      }
+    }
+  }
+  if (!dropped) return false;
+  delete payload[dropped];
+  return true;
+}
+
 /** Insert a link, omitting blank/optional columns Catalyst rejects. */
 async function insertSubscriberLink(req, data) {
   const payload = compactLinkPayload(data);
@@ -138,29 +161,75 @@ async function insertSubscriberLink(req, data) {
     try {
       return await insertRow(req, "subscriber_links", payload);
     } catch (err) {
-      const msg = String(err?.message || err);
-      console.error("subscriber_link_insert_failed", msg, "| keys:", Object.keys(payload));
-
-      let dropped = null;
-      for (const col of OPTIONAL_LINK_COLUMNS) {
-        if (col in payload && isUnknownColumn(err, col)) {
-          dropped = col;
-          break;
-        }
-      }
-      if (!dropped && /INVALID_INPUT|Invalid input value/i.test(msg)) {
-        for (const col of OPTIONAL_LINK_COLUMNS) {
-          if (col in payload) {
-            dropped = col;
-            break;
-          }
-        }
-      }
-      if (!dropped) throw err;
-      delete payload[dropped];
+      if (!(await retryOptionalColumns(err, payload, "subscriber_link_insert_failed"))) throw err;
     }
   }
   return insertRow(req, "subscriber_links", payload);
+}
+
+async function updateSubscriberLink(req, rowId, data) {
+  const required = {};
+  const optional = {};
+  for (const [key, value] of Object.entries(data || {})) {
+    if (value === undefined) continue;
+    if (OPTIONAL_LINK_COLUMNS.includes(key)) optional[key] = value == null ? "" : value;
+    else if (value !== null) required[key] = value;
+  }
+  if (Object.keys(required).length) {
+    await updateRow(req, "subscriber_links", rowId, required);
+  }
+  for (const [key, value] of Object.entries(optional)) {
+    try {
+      await updateRow(req, "subscriber_links", rowId, { [key]: value });
+    } catch (err) {
+      console.error("subscriber_link_update_optional_skipped", key, String(err?.message || err));
+    }
+  }
+  return findByRowId(req, "subscriber_links", rowId);
+}
+
+async function assertCanManageLink(req, row) {
+  if (!row) {
+    const err = new Error("Link not found");
+    err.status = 404;
+    throw err;
+  }
+  if (isInstaller(req.user)) {
+    const installer = await approvedInstallerForUser(req);
+    if (!installerOwnsLink(installer, row)) {
+      const err = new Error("Forbidden");
+      err.status = 403;
+      throw err;
+    }
+    return installer;
+  }
+  if (isStaff(req.user)) {
+    if (safeStr(row.created_by).toLowerCase() !== safeStr(req.user.email).toLowerCase()) {
+      const err = new Error("Forbidden");
+      err.status = 403;
+      throw err;
+    }
+    return null;
+  }
+  const err = new Error("Forbidden");
+  err.status = 403;
+  throw err;
+}
+
+async function countLinkUses(req, linkRowId) {
+  try {
+    const subs = await findMany(
+      req,
+      "subscriptions",
+      `subscriber_link_rowid='${escapeZcql(linkRowId)}'`,
+      "CREATEDTIME DESC",
+      300,
+      0,
+    );
+    return subs.length;
+  } catch {
+    return null;
+  }
 }
 
 function createSubscriberLinksRouter() {
@@ -168,15 +237,24 @@ function createSubscriberLinksRouter() {
 
   router.get("/api/subscriber-links", requireAuth, requireStaffOrInstaller, async (req, res) => {
     try {
+      const installerMap = await installerByEmailMap(req);
       let rows;
       if (isInstaller(req.user)) {
         const installer = await approvedInstallerForUser(req);
         if (!installer) return res.status(403).json({ ok: false, error: "Installer profile not found" });
         rows = await findInstallerLinks(req, installer);
       } else {
-        rows = await findMany(req, "subscriber_links", "", "CREATEDTIME DESC", 100, 0);
+        // Each staff user only sees links they created.
+        const email = safeStr(req.user.email).toLowerCase();
+        rows = await findMany(
+          req,
+          "subscriber_links",
+          `created_by='${escapeZcql(email)}'`,
+          "CREATEDTIME DESC",
+          100,
+          0,
+        );
       }
-      const installerMap = await installerByEmailMap(req);
       const enriched = [];
       for (const row of rows) {
         const plan = row.plan_rowid ? await findByRowId(req, "plans", row.plan_rowid) : null;
@@ -295,19 +373,90 @@ function createSubscriberLinksRouter() {
   router.post("/api/subscriber-links/:id/active", requireAuth, requireStaffOrInstaller, async (req, res) => {
     try {
       const row = await findByRowId(req, "subscriber_links", req.params.id);
-      if (!row) return res.status(404).json({ ok: false, error: "Link not found" });
-      if (isInstaller(req.user)) {
-        const installer = await approvedInstallerForUser(req);
-        if (!installerOwnsLink(installer, row)) {
-          return res.status(403).json({ ok: false, error: "Forbidden" });
-        }
-      }
+      await assertCanManageLink(req, row);
       const active = !(String(row.active) === "false" || row.active === false);
       await updateRow(req, "subscriber_links", row.ROWID, { active: !active });
       const updated = await findByRowId(req, "subscriber_links", row.ROWID);
       return res.json({ ok: true, link: { ...updated, url: linkUrl(updated.token) } });
     } catch (err) {
-      return res.status(500).json({ ok: false, error: schemaHint(err) });
+      return res.status(err.status || 500).json({ ok: false, error: schemaHint(err) });
+    }
+  });
+
+  /** Edit an unused link (0 subscriptions). Token / URL stay the same. */
+  router.patch("/api/subscriber-links/:id", requireAuth, requireStaffOrInstaller, async (req, res) => {
+    try {
+      const row = await findByRowId(req, "subscriber_links", req.params.id);
+      await assertCanManageLink(req, row);
+      const uses = await countLinkUses(req, row.ROWID);
+      if (uses == null) {
+        return res.status(400).json({ ok: false, error: "Could not verify link usage; try again" });
+      }
+      if (uses > 0) {
+        return res.status(400).json({ ok: false, error: "This link already has subscribers and cannot be edited" });
+      }
+
+      const name = safeStr(req.body?.name);
+      const plan_rowid = safeStr(req.body?.plan_rowid);
+      const note = safeStr(req.body?.note);
+      if (!name) return res.status(400).json({ ok: false, error: "Name is required" });
+      const plan = plan_rowid ? await findByRowId(req, "plans", plan_rowid) : null;
+      if (!plan) return res.status(400).json({ ok: false, error: "Plan is required" });
+      if (String(plan.active) === "false") {
+        return res.status(400).json({ ok: false, error: "Choose an active plan" });
+      }
+
+      const updates = {
+        name,
+        plan_rowid: String(plan.ROWID),
+      };
+      if (req.body?.note !== undefined) updates.note = note;
+
+      if (isInstaller(req.user)) {
+        const installer = await approvedInstallerForUser(req);
+        const referred_by = installerLabel(installer);
+        if (referred_by) updates.referred_by = referred_by;
+      } else if (isStaff(req.user)) {
+        let referred_by = safeStr(req.body?.referred_by);
+        const installer_rowid = safeStr(req.body?.installer_rowid);
+        if (installer_rowid && !referred_by) {
+          const installer = await findByRowId(req, "installers", installer_rowid);
+          if (installer) referred_by = installerLabel(installer);
+        }
+        if (req.body?.referred_by !== undefined || req.body?.installer_rowid !== undefined) {
+          updates.referred_by = referred_by;
+          if (installer_rowid) updates.installer_rowid = installer_rowid;
+        }
+        if (req.body?.promotion_rowid !== undefined) {
+          try {
+            const promoFields = await resolvePromotionFields(req, req.body?.promotion_rowid);
+            updates.promotion_rowid = promoFields.promotion_rowid;
+            updates.promotion_name = promoFields.promotion_name;
+          } catch (promoErr) {
+            return res.status(promoErr.status || 400).json({ ok: false, error: String(promoErr.message || promoErr) });
+          }
+        }
+      }
+
+      const updated = await updateSubscriberLink(req, row.ROWID, updates);
+      await logActivity(req, {
+        actor_type: req.user.role,
+        actor_email: req.user.email,
+        action: "subscriber_link.update",
+        entity_type: "subscriber_link",
+        entity_rowid: String(row.ROWID),
+        summary: `Updated subscriber link ${name}`,
+      });
+      return res.json({
+        ok: true,
+        link: {
+          ...updated,
+          referred_by: safeStr(updated?.referred_by) || safeStr(updates.referred_by) || resolveReferredBy(updated, await installerByEmailMap(req)),
+          url: linkUrl(updated.token),
+        },
+      });
+    } catch (err) {
+      return res.status(err.status || 500).json({ ok: false, error: schemaHint(err) });
     }
   });
 

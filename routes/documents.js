@@ -1,14 +1,12 @@
 "use strict";
 
 const express = require("express");
-const fs = require("fs");
-const os = require("os");
 const path = require("path");
 const multer = require("multer");
-const { Stratus } = require("@zcatalyst/stratus");
 const { findByRowId, findMany, insertRow, updateRow, escapeZcql, logActivity } = require("../catalyst/datastore");
 const { requireAuth, requireStaff, isStaff, safeStr } = require("../utils/authUtils");
 const { nowUtcForCatalyst } = require("../utils/dateUtils");
+const { putBuffer, getObjectBuffer, safeFileName, bucketName } = require("../services/stratusStorage");
 
 const STATUSES = ["pending", "received", "approved", "resubmit"];
 const ALLOWED_EXT = new Set([".pdf", ".png", ".jpg", ".jpeg", ".webp"]);
@@ -23,35 +21,18 @@ function schemaHint(err) {
   if (/client_documents|consent_records/i.test(msg)) {
     return `${msg}. Add the client_documents and consent_records tables from datastore-schema.md, then try again.`;
   }
-  if (/bucket|stratus|STRATUS_BUCKET/i.test(msg)) {
-    return `${msg}. In Catalyst, open Stratus and use Create Bucket, then set STRATUS_BUCKET to that bucket name.`;
+  if (/bucket|stratus|STRATUS_BUCKET|app credentials|initialize the app|domain suffix/i.test(msg)) {
+    return `${msg}. Set STRATUS_BUCKET and STRATUS_BUCKET_URL (copy the Development bucket URL from Catalyst → Stratus), then restart catalyst serve.`;
   }
   return msg;
-}
-
-function safeFileName(name) {
-  const base = path.basename(String(name || "document")).replace(/[^\w.\-]+/g, "_").slice(0, 80);
-  return base || "document";
 }
 
 function clientScope(req) {
   return safeStr(req.user?.client_rowid || req.user?.clientRowId);
 }
 
-function bucketName() {
-  const name = safeStr(process.env.STRATUS_BUCKET);
-  if (!name) {
-    throw new Error("STRATUS_BUCKET is not set. Create a bucket in Catalyst Stratus, then set STRATUS_BUCKET to its name.");
-  }
-  return name;
-}
-
 function objectKey(clientId, filename) {
   return `clients/${clientId}/${Date.now()}-${safeFileName(filename)}`;
-}
-
-function documentsBucket(name) {
-  return new Stratus().bucket(name || bucketName());
 }
 
 function createDocumentsRouter() {
@@ -90,7 +71,6 @@ function createDocumentsRouter() {
       return next();
     });
   }, async (req, res) => {
-    const tmpPath = path.join(os.tmpdir(), `manvic-${Date.now()}-${Math.random().toString(16).slice(2)}`);
     try {
       if (safeStr(req.user.role).toLowerCase() !== "client") {
         return res.status(403).json({ ok: false, error: "Only the subscriber can upload a document" });
@@ -108,11 +88,10 @@ function createDocumentsRouter() {
       if (!client) return res.status(404).json({ ok: false, error: "Client not found" });
 
       const key = objectKey(clientId, filename);
-      const storedBucket = bucketName();
-      fs.writeFileSync(tmpPath, file.buffer);
-      await documentsBucket(storedBucket).putObject(key, fs.createReadStream(tmpPath), {
+      const stored = await putBuffer(req, {
+        key,
+        buffer: file.buffer,
         contentType: safeStr(file.mimetype) || "application/octet-stream",
-        contentLength: file.buffer.length,
       });
 
       const title = safeStr(req.body?.title) || filename;
@@ -121,8 +100,8 @@ function createDocumentsRouter() {
         client_name: safeStr(client.name),
         title,
         file_name: filename,
-        bucket_name: storedBucket,
-        object_key: key,
+        bucket_name: stored.bucket_name,
+        object_key: stored.object_key,
         content_type: safeStr(file.mimetype) || "application/octet-stream",
         status: "pending",
         note: "",
@@ -144,8 +123,6 @@ function createDocumentsRouter() {
       return res.status(201).json({ ok: true, document: row });
     } catch (err) {
       return res.status(500).json({ ok: false, error: schemaHint(err) });
-    } finally {
-      fs.unlink(tmpPath, () => {});
     }
   });
 
@@ -157,14 +134,12 @@ function createDocumentsRouter() {
         return res.status(403).json({ ok: false, error: "Forbidden" });
       }
       const key = safeStr(row.object_key);
-      const name = safeStr(row.bucket_name) || bucketName();
       if (!key) return res.status(404).json({ ok: false, error: "This file is no longer available" });
-      const data = await documentsBucket(name).getObject(key);
+      const data = await getObjectBuffer(req, safeStr(row.bucket_name) || bucketName(), key);
       const filename = safeFileName(row.file_name || "document");
       res.setHeader("Content-Type", safeStr(row.content_type) || "application/octet-stream");
       res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
-      if (data && typeof data.pipe === "function") return data.pipe(res);
-      return res.send(Buffer.isBuffer(data) ? data : Buffer.from(data));
+      return res.send(data);
     } catch (err) {
       return res.status(500).json({ ok: false, error: schemaHint(err) });
     }

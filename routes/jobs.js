@@ -26,13 +26,95 @@ const upload = multer({
 
 function schemaHint(err) {
   const msg = String(err?.message || err);
-  if (/installer_jobs|job_evidence|due_date|location|needs_info/i.test(msg)) {
+  if (/installer_jobs|job_evidence|due_date|location|needs_info|outstanding_action/i.test(msg)) {
     return `${msg}. Add the installer_jobs columns and job_evidence table from datastore-schema.md, then try again.`;
   }
-  if (/bucket|stratus|STRATUS_BUCKET/i.test(msg)) {
-    return `${msg}. In Catalyst, open Stratus and use Create Bucket, then set STRATUS_BUCKET to that bucket name.`;
+  if (/bucket|stratus|STRATUS_BUCKET|app credentials|initialize the app|domain suffix/i.test(msg)) {
+    return `${msg}. Set STRATUS_BUCKET and STRATUS_BUCKET_URL (copy the Development bucket URL from Catalyst → Stratus), then restart catalyst serve.`;
   }
   return msg;
+}
+
+const OPTIONAL_JOB_COLUMNS = [
+  "outstanding_action",
+  "due_date",
+  "location",
+  "needs_info",
+  "completed_at",
+  "staff_message",
+];
+
+function isUnknownJobColumn(err, column) {
+  const msg = String(err?.message || err);
+  const col = String(column || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(
+    `(?:Unk(?:n)?own\\s+Column|Invalid column name)\\s+${col}|\\b${col}\\b`,
+    "i",
+  ).test(msg) && /Unk(?:n)?own|Invalid column|INVALID_INPUT/i.test(msg);
+}
+
+/** Update installer_jobs, dropping optional columns Catalyst rejects. */
+async function updateJobRow(req, rowId, data) {
+  const payload = { ...data };
+  if (payload.completed_at === "") delete payload.completed_at;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    try {
+      await updateRow(req, "installer_jobs", rowId, payload);
+      return;
+    } catch (err) {
+      let dropped = null;
+      for (const col of OPTIONAL_JOB_COLUMNS) {
+        if (col in payload && isUnknownJobColumn(err, col)) {
+          dropped = col;
+          break;
+        }
+      }
+      if (!dropped && /INVALID_INPUT|Invalid column name/i.test(String(err?.message || err))) {
+        for (const col of OPTIONAL_JOB_COLUMNS) {
+          if (col in payload) {
+            dropped = col;
+            break;
+          }
+        }
+      }
+      if (!dropped) throw err;
+      delete payload[dropped];
+    }
+  }
+  await updateRow(req, "installer_jobs", rowId, payload);
+}
+
+/** Insert installer_jobs, dropping optional columns Catalyst rejects. */
+async function insertJobRow(req, data) {
+  const payload = { ...data };
+  if (payload.completed_at === "") delete payload.completed_at;
+  for (const key of Object.keys(payload)) {
+    if (payload[key] === "" && OPTIONAL_JOB_COLUMNS.includes(key)) delete payload[key];
+  }
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    try {
+      return await insertRow(req, "installer_jobs", payload);
+    } catch (err) {
+      let dropped = null;
+      for (const col of OPTIONAL_JOB_COLUMNS) {
+        if (col in payload && isUnknownJobColumn(err, col)) {
+          dropped = col;
+          break;
+        }
+      }
+      if (!dropped && /INVALID_INPUT|Invalid column name/i.test(String(err?.message || err))) {
+        for (const col of OPTIONAL_JOB_COLUMNS) {
+          if (col in payload) {
+            dropped = col;
+            break;
+          }
+        }
+      }
+      if (!dropped) throw err;
+      delete payload[dropped];
+    }
+  }
+  return insertRow(req, "installer_jobs", payload);
 }
 
 async function installerProfile(req) {
@@ -124,7 +206,7 @@ function createJobsRouter() {
       const client = await findByRowId(req, "clients", sub.client_rowid);
       if (!location) location = clientLocation(client);
       const status = installer ? "assigned" : "unassigned";
-      const row = await insertRow(req, "installer_jobs", {
+      const row = await insertJobRow(req, {
         subscription_rowid,
         client_rowid: String(sub.client_rowid || ""),
         client_name: safeStr(client?.name),
@@ -140,7 +222,6 @@ function createJobsRouter() {
         note,
         installer_note: "",
         needs_info: false,
-        completed_at: "",
         created_by: safeStr(req.user.email),
         created_at: nowUtcForCatalyst(),
         updated_at: nowUtcForCatalyst(),
@@ -251,7 +332,7 @@ function createJobsRouter() {
       if (status === "outstanding" && !safeStr(updates.outstanding_action || row.outstanding_action)) {
         updates.outstanding_action = "Complete remaining site work";
       }
-      await updateRow(req, "installer_jobs", row.ROWID, updates);
+      await updateJobRow(req, row.ROWID, updates);
       if (row.subscription_rowid) {
         await updateRow(req, "subscriptions", row.subscription_rowid, {
           allocation_status: status,
@@ -280,7 +361,7 @@ function createJobsRouter() {
         updated_at: nowUtcForCatalyst(),
       };
       if (needs_info) updates.note = staff_message;
-      await updateRow(req, "installer_jobs", row.ROWID, updates);
+      await updateJobRow(req, row.ROWID, updates);
       return res.json({ ok: true, job: await findByRowId(req, "installer_jobs", row.ROWID) });
     } catch (err) {
       return res.status(500).json({ ok: false, error: schemaHint(err) });
@@ -313,7 +394,7 @@ function createJobsRouter() {
         return res.status(400).json({ ok: false, error: "Upload a PDF, PNG, JPG, or WEBP file" });
       }
       const key = `jobs/${row.ROWID}/${Date.now()}-${filename}`;
-      const stored = await putBuffer({
+      const stored = await putBuffer(req, {
         key,
         buffer: file.buffer,
         contentType: safeStr(file.mimetype) || "application/octet-stream",
@@ -328,7 +409,7 @@ function createJobsRouter() {
         created_at: nowUtcForCatalyst(),
       });
       if (String(row.needs_info) === "true" || row.needs_info === true) {
-        await updateRow(req, "installer_jobs", row.ROWID, {
+        await updateJobRow(req, row.ROWID, {
           needs_info: false,
           updated_at: nowUtcForCatalyst(),
         }).catch(() => {});
@@ -354,7 +435,7 @@ function createJobsRouter() {
       } else if (role !== "admin" && role !== "staff") {
         return res.status(403).json({ ok: false, error: "Forbidden" });
       }
-      const data = await getObjectBuffer(safeStr(evidence.bucket_name) || bucketName(), evidence.object_key);
+      const data = await getObjectBuffer(req, safeStr(evidence.bucket_name) || bucketName(), evidence.object_key);
       res.setHeader("Content-Type", safeStr(evidence.content_type) || "application/octet-stream");
       res.setHeader("Content-Disposition", `attachment; filename="${safeFileName(evidence.file_name)}"`);
       return res.send(data);
