@@ -46,7 +46,7 @@ Column names must match exactly (case-sensitive where Catalyst requires it).
 14. `installer_links`
 15. `installers`
 16. `consent_records` (after `clients` and `users`)
-17. `client_documents` (after `clients`)
+17. `installer_documents` (after `installers`)
 18. `installer_jobs` (after `installers` and `subscriptions`)
 19. `promotions`
 20. `installer_incentives` (after `installers`)
@@ -362,15 +362,17 @@ Stored when someone accepts the terms and the POPIA notice on a subscriber link.
 | accepted_at | DateTime | — | when they accepted |
 | subscriber_link_rowid | Var Char | 40 | the link they used |
 
-## 17. `client_documents`
+## 17. `installer_documents`
 
-Files the subscriber uploads. Staff set the status. The file itself is an object in a Catalyst Stratus bucket. Create the bucket in the console (Create Bucket), then set `STRATUS_BUCKET` to that bucket name.
+Licences and compliance files an **approved installer** uploads (PSIRA, company registration, etc.). Staff set the status. Files live in the Stratus bucket (`STRATUS_BUCKET`). Installers see only their own rows.
 
 | Column | Type | Max / options | Notes |
 |---|---|---|---|
-| client_rowid | Var Char | 40 · Search Index | owner; a client only sees their own rows |
-| client_name | Var Char | 150 | name at upload time |
-| title | Var Char | 150 | label the subscriber gives the file |
+| installer_rowid | Var Char | 40 · Search Index | owner; installer portal scopes by this |
+| installer_name | Var Char | 150 | company name at upload time |
+| document_type | Var Char | 40 | `psira` \| `company_reg` \| `id_responsible` \| `insurance` \| `vat` \| `other` |
+| title | Var Char | 150 | label (defaults from document type) |
+| expiry_date | Date | — | optional — used to flag expired licences |
 | file_name | Var Char | 150 | original file name |
 | bucket_name | Var Char | 100 | Stratus bucket the object was stored in |
 | object_key | Var Char | 255 | path of the object inside the bucket |

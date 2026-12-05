@@ -15,6 +15,7 @@ const {
 const { requireAuth, requireStaff, safeStr } = require("../utils/authUtils");
 const { nowUtcForCatalyst, todayYmdSa } = require("../utils/dateUtils");
 const { putBuffer, getObjectBuffer, safeFileName, bucketName } = require("../services/stratusStorage");
+const { complianceForInstaller } = require("../services/installerCompliance");
 
 const JOB_STATUSES = ["unassigned", "assigned", "outstanding", "completed"];
 const ALLOWED_EXT = new Set([".pdf", ".png", ".jpg", ".jpeg", ".webp"]);
@@ -238,6 +239,15 @@ function createJobsRouter() {
         if (!installer || safeStr(installer.status).toLowerCase() !== "approved") {
           return res.status(400).json({ ok: false, error: "Choose an approved installer" });
         }
+        const compliance = await complianceForInstaller(req, installer.ROWID);
+        if (!compliance.ready_for_jobs) {
+          return res.status(400).json({
+            ok: false,
+            error:
+              "This installer has not completed licence compliance yet. Approve PSIRA, company registration, and responsible-person ID under Installer licences.",
+            compliance,
+          });
+        }
       }
 
       const client = await findByRowId(req, "clients", sub.client_rowid);
@@ -345,6 +355,15 @@ function createJobsRouter() {
       const installer = await findByRowId(req, "installers", installer_rowid);
       if (!installer || safeStr(installer.status).toLowerCase() !== "approved") {
         return res.status(400).json({ ok: false, error: "Choose an approved installer" });
+      }
+      const compliance = await complianceForInstaller(req, installer.ROWID);
+      if (!compliance.ready_for_jobs) {
+        return res.status(400).json({
+          ok: false,
+          error:
+            "This installer has not completed licence compliance yet. Approve required documents under Installer licences first.",
+          compliance,
+        });
       }
       const installer_name = safeStr(installer.company_name) || safeStr(installer.contact_name);
       const nextStatus = safeStr(row.status).toLowerCase() === "unassigned" ? "assigned" : safeStr(row.status).toLowerCase() || "assigned";

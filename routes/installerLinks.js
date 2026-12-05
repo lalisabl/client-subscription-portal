@@ -277,7 +277,14 @@ function createInstallerLinksRouter() {
       const row = await findOne(req, "installers", `email='${escapeZcql(email)}' AND status='approved'`);
       if (!row) return res.status(404).json({ ok: false, error: "Installer profile not found" });
       delete row.password_hash;
-      return res.json({ ok: true, installer: row });
+      let compliance = null;
+      try {
+        const { complianceForInstaller } = require("../services/installerCompliance");
+        compliance = await complianceForInstaller(req, row.ROWID);
+      } catch {
+        compliance = null;
+      }
+      return res.json({ ok: true, installer: row, compliance });
     } catch (err) {
       return res.status(500).json({ ok: false, error: schemaHint(err) });
     }
