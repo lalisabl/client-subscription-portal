@@ -10,17 +10,18 @@
     "DEFAULT_VAT_RATE": "15",
     "INVOICE_PREFIX": "INV-",
     "PAYSTACK_TEST_MODE": "true",
-    "SMTP_HOST": "mail.emarketingconcepts.online",
+    "SMTP_HOST": "smtp.manvic.biz",
     "SMTP_PORT": "465",
-    "SMTP_FROM_EMAIL": "dev@emarketingconcepts.online",
+    "SMTP_FROM_EMAIL": "dev@manvic.biz",
     "SMTP_FROM_NAME": "Manvic Client Portal",
     "SMTP_SECURE": "true",
     "JWT_SECRET": "dev-manvic-jwt-secret-change-me-32chars",
     "PAYSTACK_SECRET_KEY": "sk_test_1453db6f99ed63cd0ee817ef339784797b942a85",
     "INTERNAL_API_SECRET": "dev-manvic-internal-secret-32chars",
     "PASSWORD_RESET_TOKEN_SECRET": "dev-manvic-password-reset-secret-32",
-    "SMTP_USER": "dev@emarketingconcepts.online",
-    "SMTP_PASS": "lbG2*Vw1G?=k+!Xq"
+    "SMTP_USER": "dev@manvic.biz",
+    "SMTP_PASS": "lbG2*Vw1G?=k+!Xq",
+    "STRATUS_BUCKET": "manvicfile"
   },
   "memory": 256,
   "scripts": {
