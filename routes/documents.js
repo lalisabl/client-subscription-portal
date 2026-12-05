@@ -10,6 +10,7 @@ const { putBuffer, getObjectBuffer, safeFileName, bucketName } = require("../ser
 const { installerProfile } = require("./jobs");
 const {
   normalizeType,
+  resolveDocumentType,
   complianceForInstaller,
   summarizeCompliance,
   REQUIRED_TYPES,
@@ -44,19 +45,94 @@ function objectKey(installerId, filename) {
   return `installers/${installerId}/${Date.now()}-${safeFileName(filename)}`;
 }
 
-async function insertDocumentRow(req, payload) {
-  try {
-    return await insertRow(req, TABLE, payload);
-  } catch (err) {
-    const msg = String(err?.message || err);
-    if (/document_type|expiry_date/i.test(msg)) {
-      const lean = { ...payload };
-      delete lean.document_type;
-      delete lean.expiry_date;
-      return insertRow(req, TABLE, lean);
-    }
-    throw err;
+/** Drop these first when Catalyst returns INVALID_INPUT / unknown column. */
+const OPTIONAL_DOC_COLUMNS = [
+  "expiry_date",
+  "document_type",
+  "reviewed_at",
+  "reviewed_by",
+  "note",
+  "created_at",
+  "uploaded_by",
+  "content_type",
+];
+
+function isUnknownDocColumn(err, column) {
+  const msg = String(err?.message || err);
+  const col = String(column || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return (
+    new RegExp(`(?:Unk(?:n)?own\\s+Column|Invalid column name)\\s+${col}`, "i").test(msg) ||
+    (new RegExp(`\\b${col}\\b`, "i").test(msg) && /Unk(?:n)?own|Invalid column|INVALID_INPUT|Invalid input value/i.test(msg))
+  );
+}
+
+/**
+ * Catalyst rejects empty strings on Date / DateTime / some Var Char columns with
+ * "Invalid input value for column name". Omit blanks entirely.
+ */
+function compactDocumentPayload(data) {
+  const out = {};
+  for (const [key, value] of Object.entries(data || {})) {
+    if (value === undefined || value === null) continue;
+    if (typeof value === "string" && value.trim() === "") continue;
+    out[key] = value;
   }
+  return out;
+}
+
+function isInvalidDocInput(err) {
+  return /INVALID_INPUT|Invalid input value|Invalid column name|Unk(?:n)?own\s+Column/i.test(
+    String(err?.message || err),
+  );
+}
+
+async function retryDropOptionalDocColumn(err, payload, label) {
+  const msg = String(err?.message || err);
+  console.error(label, msg, "| keys:", Object.keys(payload));
+  let dropped = null;
+  for (const col of OPTIONAL_DOC_COLUMNS) {
+    if (col in payload && isUnknownDocColumn(err, col)) {
+      dropped = col;
+      break;
+    }
+  }
+  if (!dropped && isInvalidDocInput(err)) {
+    for (const col of OPTIONAL_DOC_COLUMNS) {
+      if (col in payload) {
+        dropped = col;
+        break;
+      }
+    }
+  }
+  if (!dropped) return false;
+  console.error(label, "dropping column", dropped);
+  delete payload[dropped];
+  return true;
+}
+
+async function insertDocumentRow(req, data) {
+  const payload = compactDocumentPayload(data);
+  for (let attempt = 0; attempt < OPTIONAL_DOC_COLUMNS.length; attempt += 1) {
+    try {
+      return await insertRow(req, TABLE, payload);
+    } catch (err) {
+      if (!(await retryDropOptionalDocColumn(err, payload, "doc_insert_failed"))) throw err;
+    }
+  }
+  return insertRow(req, TABLE, payload);
+}
+
+async function updateDocumentRow(req, rowId, data) {
+  const payload = compactDocumentPayload(data);
+  for (let attempt = 0; attempt < OPTIONAL_DOC_COLUMNS.length; attempt += 1) {
+    try {
+      await updateRow(req, TABLE, rowId, payload);
+      return;
+    } catch (err) {
+      if (!(await retryDropOptionalDocColumn(err, payload, "doc_update_failed"))) throw err;
+    }
+  }
+  await updateRow(req, TABLE, rowId, payload);
 }
 
 async function assertInstallerCanAccess(req, installerRowid) {
@@ -88,7 +164,11 @@ function createDocumentsRouter() {
       if (status && STATUSES.includes(status)) {
         where = where ? `${where} AND status='${escapeZcql(status)}'` : `status='${escapeZcql(status)}'`;
       }
-      const rows = await findMany(req, TABLE, where, "CREATEDTIME DESC", 200, 0);
+      const rawRows = await findMany(req, TABLE, where, "CREATEDTIME DESC", 200, 0);
+      const rows = rawRows.map((r) => ({
+        ...r,
+        document_type: resolveDocumentType(r),
+      }));
       let compliance = null;
       if (!isStaff(req.user)) {
         const me = await installerProfile(req);
@@ -129,6 +209,8 @@ function createDocumentsRouter() {
         summaries[String(inst.ROWID)] = {
           ...compliance,
           installer_name: installerLabel(inst),
+          contact_name: safeStr(inst.contact_name),
+          email: safeStr(inst.email),
         };
       }
       return res.json({ ok: true, summaries });
@@ -180,18 +262,15 @@ function createDocumentsRouter() {
         installer_rowid: String(installer.ROWID),
         installer_name: label,
         document_type,
-        expiry_date,
+        ...(expiry_date ? { expiry_date } : {}),
         title,
         file_name: filename,
         bucket_name: stored.bucket_name,
         object_key: stored.object_key,
         content_type: safeStr(file.mimetype) || "application/octet-stream",
         status: "pending",
-        note: "",
         uploaded_by: safeStr(req.user.email),
-        reviewed_by: "",
         created_at: nowUtcForCatalyst(),
-        reviewed_at: "",
       });
 
       await logActivity(req, {
@@ -245,9 +324,9 @@ function createDocumentsRouter() {
       if (status === "resubmit" && !note) {
         return res.status(400).json({ ok: false, error: "Add a note explaining what to resubmit" });
       }
-      await updateRow(req, TABLE, row.ROWID, {
+      await updateDocumentRow(req, row.ROWID, {
         status,
-        note,
+        ...(note ? { note } : {}),
         reviewed_by: safeStr(req.user.email),
         reviewed_at: nowUtcForCatalyst(),
       });

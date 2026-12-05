@@ -49,6 +49,28 @@ function normalizeType(raw) {
   return TYPE_BY_ID.has(id) ? id : "other";
 }
 
+/**
+ * Resolve document type from stored `document_type`, falling back to `title` / `file_name`
+ * when the optional `document_type` column has not been added to Catalyst yet.
+ */
+function resolveDocumentType(row) {
+  const direct = normalizeType(row?.document_type);
+  if (direct !== "other") return direct;
+  const text = `${String(row?.title || "")} ${String(row?.file_name || "")}`.toLowerCase();
+  if (!text.trim()) return "other";
+  for (const t of REQUIRED_TYPES) {
+    if (text.includes(t.label.toLowerCase())) return t.id;
+  }
+  if (/\bpsira\b/.test(text)) return "psira";
+  if (/\bcipc\b|company\s+reg|ck1|cm1|cor14/.test(text)) return "company_reg";
+  if (/responsible\s+person|id\s*[—–-]\s*responsible|\bid\b.*(director|owner|responsible|copy)|passport/.test(text)) {
+    return "id_responsible";
+  }
+  if (/liability|insurance/.test(text)) return "insurance";
+  if (/\bvat\b|vat103/.test(text)) return "vat";
+  return "other";
+}
+
 function parseExpiry(raw) {
   const s = String(raw || "").trim();
   if (!s) return null;
@@ -104,18 +126,25 @@ function summarizeCompliance(rows = []) {
   });
 
   for (const row of sorted) {
-    const typeId = normalizeType(row.document_type);
+    const typeId = resolveDocumentType(row);
     const slot = byType[typeId] || byType.other;
     const st = String(row.status || "pending").toLowerCase();
-    if (slot.status === "approved" && st !== "approved") continue;
-    if (slot.document_rowid && st !== "approved" && slot.status === "approved") continue;
-
     const expiry = parseExpiry(row.expiry_date);
+    const expired = isExpired(expiry);
+
+    if (slot.document_rowid) {
+      // Newest upload already captured; only prefer an older row if it's a valid, non-expired approval
+      // so an installer stays cleared while a renewal is pending review.
+      const keepOlderApproval =
+        slot.status !== "approved" && st === "approved" && !expired;
+      if (!keepOlderApproval) continue;
+    }
+
     slot.status = st;
     slot.document_rowid = row.ROWID;
     slot.title = row.title || row.file_name || "";
     slot.expiry_date = row.expiry_date || "";
-    slot.expired = isExpired(expiry);
+    slot.expired = expired;
     slot.note = row.note || "";
   }
 
@@ -154,6 +183,7 @@ module.exports = {
   REQUIRED_TYPES,
   REQUIRED_IDS,
   normalizeType,
+  resolveDocumentType,
   summarizeCompliance,
   complianceForInstaller,
   isExpired,
